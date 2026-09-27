@@ -1,4 +1,4 @@
-# 🧠 Second Brain v2.0 — AI Memory trên Cloudflare Workers
+# 🧠 Second Brain v2.1 — AI Memory trên Cloudflare Workers
 
 > Fork từ [rahilp/second-brain-cloudflare](https://github.com/rahilp/second-brain-cloudflare) — đã tối ưu cho **tiếng Việt** và hướng dẫn tích hợp với **Antigravity** + **Codex**.
 
@@ -14,9 +14,22 @@
 | Memory Graph | ❌ | ✅ Auto-link + Multi-hop recall |
 | Graceful Degradation | ❌ | ✅ SQL keyword fallback |
 | Advanced Recall | Basic | ✅ MMR, Recency weighting, Similarity cutoff |
-| Phiên bản | 1.0.0 | **2.0.0** |
+| Phiên bản | 1.0.0 | **2.1.0** |
 
 ---
+
+## What's new in v2.1
+
+### 🔄 Global Local ↔ Cloud Replica
+Global durable memories now synchronize bidirectionally between the Windows local store and this Cloudflare Worker. The local store remains primary; repo-scoped memories stay local-only. Sync is incremental and idempotent via stable memory IDs plus `sync_meta` cursors/tombstones.
+
+- Local client: `python local/local_brain.py sync`
+- Pull only: `python local/local_brain.py sync --pull-only`
+- Push only: `python local/local_brain.py sync --push-only`
+- Cloud endpoints: authenticated `GET /sync/changes` and `POST /sync/upsert`
+- Conflict rule: if both copies changed, local wins and is pushed with a newer revision timestamp.
+- Windows runner: `local/sync-second-brain.ps1` writes bounded operational logs under `%LOCALAPPDATA%\\SecondBrain\\sync.log` and reads `SECOND_BRAIN_TOKEN` from the process/user environment.
+- Recommended automation: run the sync runner every 15 minutes as the signed-in user; the token is never copied into the task arguments or repository.
 
 ## What's new in v2.0
 

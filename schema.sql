@@ -24,3 +24,17 @@ CREATE TABLE IF NOT EXISTS edges (
 
 CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
+
+-- Replica metadata for bidirectional local/global sync. The entry payload stays
+-- in `entries`; tombstones live here after a cloud or local delete.
+CREATE TABLE IF NOT EXISTS sync_meta (
+  entry_id    TEXT PRIMARY KEY,
+  updated_at  INTEGER NOT NULL,
+  origin      TEXT NOT NULL DEFAULT 'cloud',
+  deleted_at  INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_meta_updated_at ON sync_meta(updated_at, entry_id);
+
+INSERT OR IGNORE INTO sync_meta (entry_id, updated_at, origin, deleted_at)
+SELECT id, created_at, source, NULL FROM entries;

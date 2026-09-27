@@ -46,6 +46,8 @@ const MAX_VECTORIZE_TOP_K_WITH_METADATA = 50;
 const RECENCY_WEIGHT_DEFAULT = 0.3;
 const MAX_HOPS = 3;
 const MAX_CONNECTIONS_DEPTH = 3;
+const MAX_SYNC_BATCH_SIZE = 25;
+const MAX_SYNC_ID_CHARS = 160;
 
 // Edge relation types
 const VALID_RELATIONS = ["related", "extends", "contradicts", "depends_on"] as const;
@@ -233,7 +235,16 @@ async function initializeDatabase(env: Env): Promise<void> {
       env.DB.prepare(`CREATE TABLE IF NOT EXISTS edges (source_id TEXT NOT NULL, target_id TEXT NOT NULL, relation TEXT NOT NULL DEFAULT 'related', weight REAL NOT NULL DEFAULT 1.0, created_at INTEGER NOT NULL, PRIMARY KEY (source_id, target_id))`),
       env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id)`),
       env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS sync_meta (entry_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT 'cloud', deleted_at INTEGER)`),
+      env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_sync_meta_updated_at ON sync_meta(updated_at, entry_id)`),
     ]);
+
+    // Existing cloud entries predate replica metadata. Backfill them lazily and
+    // idempotently so sync can export the whole durable history on first run.
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO sync_meta (entry_id, updated_at, origin, deleted_at)
+       SELECT id, created_at, source, NULL FROM entries`
+    ).run();
   } catch (e) {
     console.error("Database initialization error:", e);
     throw e;
@@ -248,6 +259,56 @@ function ensureDatabase(env: Env): Promise<void> {
     throw e;
   });
   return databaseInitPromise;
+}
+
+async function touchSyncMeta(
+  env: Env,
+  entryId: string,
+  updatedAt: number,
+  origin: string,
+  deletedAt: number | null = null
+): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO sync_meta (entry_id, updated_at, origin, deleted_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(entry_id) DO UPDATE SET
+       updated_at = excluded.updated_at,
+       origin = excluded.origin,
+       deleted_at = excluded.deleted_at`
+  ).bind(entryId, updatedAt, origin, deletedAt).run();
+}
+
+function assertSyncId(value: unknown): string {
+  const id = assertText(value, "id", MAX_SYNC_ID_CHARS);
+  if (!/^[A-Za-z0-9._:-]+$/.test(id)) {
+    throw new ValidationError("id contains unsupported characters");
+  }
+  return id;
+}
+
+function assertSyncTimestamp(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new ValidationError(`${field} must be a positive integer Unix timestamp in milliseconds`);
+  }
+  return value;
+}
+
+async function deleteEntryPayload(env: Env, id: string): Promise<void> {
+  const row = await env.DB.prepare(
+    `SELECT vector_ids FROM entries WHERE id = ?`
+  ).bind(id).first() as Record<string, unknown> | null;
+  const vectorIds = safeJsonArray(row?.vector_ids);
+
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM entries WHERE id = ?`).bind(id),
+    env.DB.prepare(`DELETE FROM edges WHERE source_id = ? OR target_id = ?`).bind(id, id),
+  ]);
+
+  try {
+    if (vectorIds.length) await env.VECTORIZE.deleteByIds(vectorIds);
+  } catch (e) {
+    console.error("Vectorize delete failed during sync/delete (non-fatal):", e);
+  }
 }
 
 function safeJsonArray(value: unknown): string[] {
@@ -502,9 +563,11 @@ async function appendToEntry(
   const separator = `\n\n[Update ${timestamp}]: `;
   const newContent = existingContent + separator + addition;
 
+  const updatedAt = Date.now();
   await env.DB.prepare(
     `UPDATE entries SET content = ? WHERE id = ?`
   ).bind(newContent, id).run();
+  await touchSyncMeta(env, id, updatedAt, source, null);
 
   const chunks = chunkText(addition);
   const embeddings = await embedTextsInBatches(chunks, env);
@@ -763,7 +826,7 @@ function applyMMR(candidates: MMRCandidate[], lambda: number, topK: number): MMR
 // ─── MCP Server ───────────────────────────────────────────────────────────────
 
 function buildMcpServer(env: Env): McpServer {
-  const server = new McpServer({ name: "second-brain", version: "2.0.0" });
+  const server = new McpServer({ name: "second-brain", version: "2.1.0" });
 
   // ── remember ────────────────────────────────────────────────────────────
   server.tool(
@@ -825,6 +888,7 @@ function buildMcpServer(env: Env): McpServer {
       await env.DB.prepare(
         `INSERT INTO entries (id, content, tags, source, created_at, vector_ids) VALUES (?, ?, ?, ?, ?, ?)`
       ).bind(id, c, JSON.stringify(finalTags), s, now, "[]").run();
+      await touchSyncMeta(env, id, now, s, null);
 
       let linkedCount = 0;
       try {
@@ -1222,12 +1286,15 @@ function buildMcpServer(env: Env): McpServer {
     { id: z.string().describe("Entry ID from recall or list_recent") },
     async ({ id }) => {
       const row = await env.DB.prepare(
-        `SELECT vector_ids FROM entries WHERE id = ?`
+        `SELECT vector_ids, source FROM entries WHERE id = ?`
       ).bind(id).first() as Record<string, unknown> | null;
       const trackedVectorIds = safeJsonArray(row?.vector_ids);
 
+      const deletedAt = Date.now();
+
       // Delete entry from D1
       await env.DB.prepare(`DELETE FROM entries WHERE id = ?`).bind(id).run();
+      await touchSyncMeta(env, id, deletedAt, String(row?.source || "cloud"), deletedAt);
 
       // Cascade: delete all edges involving this entry
       let edgesDeleted = 0;
@@ -1259,6 +1326,127 @@ function buildMcpServer(env: Env): McpServer {
   return server;
 }
 
+async function applySyncRecord(env: Env, raw: Record<string, unknown>) {
+  const id = assertSyncId(raw.id);
+  const updatedAt = assertSyncTimestamp(raw.updated_at, "updated_at");
+  const deletedAt = raw.deleted_at === undefined || raw.deleted_at === null
+    ? null
+    : assertSyncTimestamp(raw.deleted_at, "deleted_at");
+  const origin = normalizeSource(raw.origin, "local-sync");
+
+  const existingMeta = await env.DB.prepare(
+    `SELECT updated_at, deleted_at FROM sync_meta WHERE entry_id = ?`
+  ).bind(id).first() as Record<string, unknown> | null;
+
+  const existingUpdatedAt = typeof existingMeta?.updated_at === "number"
+    ? existingMeta.updated_at
+    : Number(existingMeta?.updated_at || 0);
+
+  if (existingUpdatedAt > updatedAt) {
+    return { id, status: "stale", remote_updated_at: existingUpdatedAt };
+  }
+
+  if (existingUpdatedAt === updatedAt) {
+    return { id, status: "unchanged", remote_updated_at: existingUpdatedAt };
+  }
+
+  if (deletedAt !== null) {
+    await deleteEntryPayload(env, id);
+    await touchSyncMeta(env, id, updatedAt, origin, deletedAt);
+    return { id, status: "deleted", remote_updated_at: updatedAt };
+  }
+
+  const content = assertText(raw.content, "content", MAX_CONTENT_CHARS);
+  const tags = normalizeTags(raw.tags);
+  const source = normalizeSource(raw.source, "local-sync");
+  const createdAt = assertSyncTimestamp(raw.created_at, "created_at");
+  if (updatedAt < createdAt) {
+    throw new ValidationError("updated_at must be greater than or equal to created_at");
+  }
+
+  const previous = await env.DB.prepare(
+    `SELECT vector_ids FROM entries WHERE id = ?`
+  ).bind(id).first() as Record<string, unknown> | null;
+  const previousVectorIds = safeJsonArray(previous?.vector_ids);
+
+  if (previousVectorIds.length) {
+    try {
+      await env.VECTORIZE.deleteByIds(previousVectorIds);
+    } catch (e) {
+      console.error("Vectorize delete failed before sync upsert (non-fatal):", e);
+    }
+  }
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO entries (id, content, tags, source, created_at, vector_ids)
+       VALUES (?, ?, ?, ?, ?, '[]')
+       ON CONFLICT(id) DO UPDATE SET
+         content = excluded.content,
+         tags = excluded.tags,
+         source = excluded.source,
+         created_at = excluded.created_at,
+         vector_ids = '[]'`
+    ).bind(id, content, JSON.stringify(tags), source, createdAt),
+    env.DB.prepare(`DELETE FROM edges WHERE source_id = ? OR target_id = ?`).bind(id, id),
+  ]);
+
+  await touchSyncMeta(env, id, updatedAt, origin, null);
+
+  try {
+    const embedding = await embed(getDuplicateCheckSample(content), env);
+    await storeEntry(env, id, content, tags, source, createdAt, embedding);
+    await autoLinkEntry(env, id, embedding, updatedAt);
+  } catch (e) {
+    console.error("Sync upsert embedding/link failed (non-fatal):", e);
+  }
+
+  return { id, status: previous ? "updated" : "inserted", remote_updated_at: updatedAt };
+}
+
+async function listSyncChanges(
+  env: Env,
+  afterMs: number,
+  afterId: string,
+  limit: number
+) {
+  const { results } = await env.DB.prepare(
+    `SELECT
+       m.entry_id AS id,
+       m.updated_at,
+       m.origin,
+       m.deleted_at,
+       e.content,
+       e.tags,
+       e.source,
+       e.created_at
+     FROM sync_meta m
+     LEFT JOIN entries e ON e.id = m.entry_id
+     WHERE (m.updated_at > ? OR (m.updated_at = ? AND m.entry_id > ?))
+     ORDER BY m.updated_at ASC, m.entry_id ASC
+     LIMIT ?`
+  ).bind(afterMs, afterMs, afterId, limit).all();
+
+  const records = (results as Record<string, unknown>[]).map((row) => ({
+    id: row.id,
+    updated_at: Number(row.updated_at),
+    origin: row.origin,
+    deleted_at: row.deleted_at === null || row.deleted_at === undefined ? null : Number(row.deleted_at),
+    content: row.content ?? null,
+    tags: row.tags === null || row.tags === undefined ? [] : safeJsonArray(row.tags),
+    source: row.source ?? null,
+    created_at: row.created_at === null || row.created_at === undefined ? null : Number(row.created_at),
+  }));
+
+  const last = records.at(-1);
+  return {
+    records,
+    next_after_ms: last?.updated_at ?? afterMs,
+    next_after_id: last?.id ?? afterId,
+    has_more: records.length === limit,
+  };
+}
+
 // ─── Main handler ─────────────────────────────────────────────────────────────
 
 export default {
@@ -1276,7 +1464,7 @@ export default {
     // ── GET /health (no auth — for monitoring) ──
     if (url.pathname === "/health" && request.method === "GET") {
       const health: Record<string, unknown> = {
-        version: "2.0.0",
+        version: "2.1.0",
         timestamp: new Date().toISOString(),
       };
 
@@ -1359,6 +1547,7 @@ export default {
       await env.DB.prepare(
         `INSERT INTO entries (id, content, tags, source, created_at, vector_ids) VALUES (?, ?, ?, ?, ?, ?)`
       ).bind(id, c, JSON.stringify(finalTags), s, now, "[]").run();
+      await touchSyncMeta(env, id, now, s, null);
 
       ctx.waitUntil(
         (async () => {
@@ -1394,6 +1583,60 @@ export default {
         `SELECT id, content, tags, source, created_at FROM entries ORDER BY created_at DESC LIMIT ?`
       ).bind(n).all();
       return json(results);
+    }
+
+    // GET /sync/changes — authenticated incremental export for the local replica.
+    if (url.pathname === "/sync/changes" && request.method === "GET") {
+      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      await ensureDatabase(env);
+
+      const rawAfterMs = Number(url.searchParams.get("after_ms") ?? "0");
+      const afterMs = Number.isSafeInteger(rawAfterMs) && rawAfterMs >= 0 ? rawAfterMs : 0;
+      const afterId = (url.searchParams.get("after_id") ?? "").slice(0, MAX_SYNC_ID_CHARS);
+      const rawLimit = Number(url.searchParams.get("limit") ?? "100");
+      const limit = Number.isSafeInteger(rawLimit)
+        ? Math.min(Math.max(rawLimit, 1), 500)
+        : 100;
+
+      return json(await listSyncChanges(env, afterMs, afterId, limit));
+    }
+
+    // POST /sync/upsert — idempotent batch replication from the local primary.
+    if (url.pathname === "/sync/upsert" && request.method === "POST") {
+      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      const largeBodyResponse = rejectLargeBody(request);
+      if (largeBodyResponse) return largeBodyResponse;
+      await ensureDatabase(env);
+
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonObject(request);
+      } catch (e) {
+        if (e instanceof ValidationError) return json({ error: e.message }, e.status);
+        throw e;
+      }
+
+      if (!Array.isArray(body.records)) {
+        return json({ error: "records must be an array" }, 400);
+      }
+      if (body.records.length > MAX_SYNC_BATCH_SIZE) {
+        return json({ error: `Too many sync records. Limit: ${MAX_SYNC_BATCH_SIZE}` }, 413);
+      }
+
+      const outcomes = [];
+      try {
+        for (const item of body.records) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            throw new ValidationError("each sync record must be an object");
+          }
+          outcomes.push(await applySyncRecord(env, item as Record<string, unknown>));
+        }
+      } catch (e) {
+        if (e instanceof ValidationError) return json({ error: e.message }, e.status);
+        throw e;
+      }
+
+      return json({ ok: true, outcomes });
     }
 
     // /mcp
