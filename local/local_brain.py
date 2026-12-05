@@ -135,11 +135,15 @@ def _store_for_write(scope="auto", repo_root=None, global_root=None):
     if scope == "global":
         return _store("global", global_root=global_root)
     if scope == "repo":
-        return _store("repo", repo_root=repo_root)
-
-    repo = _resolve_repo_root(repo_root) if repo_root else _find_repo_root()
-    if repo is not None:
+        repo = _resolve_repo_root(repo_root) if repo_root else _find_repo_root()
+        if repo is None:
+            raise ValueError("scope='repo' requires an explicit git/wiki repo root")
         return _store("repo", repo_root=repo)
+
+    if repo_root is not None:
+        repo = _resolve_repo_root(repo_root)
+        if repo is not None:
+            return _store("repo", repo_root=repo)
     return _store("global", global_root=global_root)
 
 
@@ -162,8 +166,9 @@ def _unique_memory_path(brain_dir, topic, now):
 def _update_index(store, filename, topic, entry_type, tags):
     index_file = store["index_file"]
     index_file.parent.mkdir(parents=True, exist_ok=True)
+    rel_link = f"wiki/lessons/{filename}" if store.get("scope") == "repo" else f"lessons/{filename}"
     index_entry = (
-        f"- [{topic}](lessons/{filename}) — {entry_type} — "
+        f"- [{topic}]({rel_link}) — {entry_type} — "
         f"{', '.join(f'#{tag}' for tag in tags)}\n"
     )
 
@@ -228,17 +233,39 @@ def _memory_summary(content):
     return ""
 
 
+def _extract_tags(content):
+    tags = []
+    for line in content.splitlines():
+        if line.startswith("**Tags:**"):
+            tags.extend(re.findall(r"#([\w.:-]+)", line))
+    return tags
+
+
 def recall(query, limit=5, scope="auto", repo_root=None, global_root=None):
     query_words = {word for word in query.lower().split() if word}
     results = []
+    stores = _stores_for_read(scope, repo_root, global_root)
+    active_repo_tag = (
+        next((s["label"].lower() for s in stores if s["scope"] == "repo"), None)
+        if scope == "auto"
+        else None
+    )
 
-    for priority, store in enumerate(_stores_for_read(scope, repo_root, global_root)):
+    for priority, store in enumerate(stores):
         brain_dir = store["brain_dir"]
         if not brain_dir.exists():
             continue
         for file_path in sorted(brain_dir.glob("*.md"), reverse=True):
             try:
                 content = file_path.read_text(encoding="utf-8")
+                if active_repo_tag and store["scope"] == "global":
+                    repo_tags = {
+                        t.lower()
+                        for t in _extract_tags(content)
+                        if t.lower().startswith("repo:")
+                    }
+                    if repo_tags and active_repo_tag not in repo_tags:
+                        continue
                 content_lower = content.lower()
                 score = sum(content_lower.count(word) for word in query_words if word in content_lower)
                 if score <= 0:
@@ -333,7 +360,7 @@ def stats(scope="auto", repo_root=None, global_root=None):
                         entry_type = line[len("**Type:**"):].strip()
                         types[entry_type] = types.get(entry_type, 0) + 1
                     elif line.startswith("**Tags:**"):
-                        for tag in re.findall(r"#([\w.-]+)", line):
+                        for tag in re.findall(r"#([\w.:-]+)", line):
                             tags[tag] = tags.get(tag, 0) + 1
             except Exception:
                 pass
@@ -395,7 +422,7 @@ def _memory_record_from_file(file_path):
     date_text = None
     for line in content.splitlines():
         if line.startswith("**Tags:**"):
-            tags = re.findall(r"#([\w.-]+)", line)
+            tags = re.findall(r"#([\w.:-]+)", line)
         elif line.startswith("**Type:**"):
             entry_type = line[len("**Type:**"):].strip() or "memory"
         elif line.startswith("**Date:**"):
@@ -409,7 +436,7 @@ def _memory_record_from_file(file_path):
         "path": file_path,
         "title": title,
         "content": canonical,
-        "tags": list(dict.fromkeys([*tags, f"type-{entry_type}"])),
+        "tags": list(dict.fromkeys([*tags, f"type-{entry_type}"]))[:20],
         "source": "local-sync",
         "origin": "local",
         "created_at": created_at,

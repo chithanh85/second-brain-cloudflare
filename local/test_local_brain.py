@@ -162,6 +162,99 @@ class LocalBrainSyncTests(unittest.TestCase):
             self.assertEqual(summary["pulled"], 1)
             self.assertIn("updated", pulled_files[0].read_text(encoding="utf-8"))
 
+    def test_auto_scope_defaults_global_and_supports_namespace_tags(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            global_root = tmp / "global_brain"
+            repo_root = tmp / "repo"
+            (repo_root / ".git").mkdir(parents=True)
+
+            # Without explicit repo_root, scope="auto" must target global store, never cwd repo
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(repo_root)
+                store_default = brain._store_for_write(scope="auto", repo_root=None, global_root=global_root)
+                self.assertEqual(store_default["scope"], "global")
+            finally:
+                os.chdir(orig_cwd)
+
+            # With explicit repo_root, scope="auto" targets repo and formats wiki/lessons index link
+            store_repo = brain._store_for_write(scope="auto", repo_root=repo_root, global_root=global_root)
+            self.assertEqual(store_repo["scope"], "repo")
+            many_tags = [f"t{i}" for i in range(25)] + ["repo:quant-platform"]
+            remembered = brain.remember(
+                "Namespace test",
+                "Check repo:quant-platform colon tags and 20 tag limit",
+                tags=many_tags,
+                entry_type="decision",
+                scope="auto",
+                repo_root=repo_root,
+                global_root=global_root,
+            )
+            record = brain._memory_record_from_file(Path(remembered))
+            self.assertEqual(len(record["tags"]), 20)
+            self.assertIn("repo:quant-platform", (repo_root / "docs" / "wiki-index.md").read_text(encoding="utf-8"))
+            self.assertIn("wiki/lessons/", (repo_root / "docs" / "wiki-index.md").read_text(encoding="utf-8"))
+
+    def test_auto_recall_filters_foreign_repo_tags_in_global_store(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            global_root = tmp / "global_brain"
+            repo_root = tmp / "quant-platform"
+            (repo_root / ".git").mkdir(parents=True)
+
+            brain.remember(
+                "Sharedterm quant decision",
+                "Local repo note with sharedterm",
+                tags=["repo:quant-platform"],
+                scope="repo",
+                repo_root=repo_root,
+                global_root=global_root,
+            )
+            brain.remember(
+                "Sharedterm infra decision",
+                "Global infra note with sharedterm",
+                tags=["scope:infra"],
+                scope="global",
+                global_root=global_root,
+            )
+            brain.remember(
+                "Sharedterm untagged global",
+                "Untagged note with sharedterm",
+                tags=["misc"],
+                scope="global",
+                global_root=global_root,
+            )
+            brain.remember(
+                "Sharedterm f2fsimple note",
+                "Foreign repo note with sharedterm",
+                tags=["repo:f2fsimple", "decision"],
+                scope="global",
+                global_root=global_root,
+            )
+
+            auto_hits = brain.recall(
+                "sharedterm",
+                limit=10,
+                scope="auto",
+                repo_root=repo_root,
+                global_root=global_root,
+            )
+            auto_summaries = {item["summary"] for item in auto_hits}
+            self.assertIn("Lesson: Sharedterm quant decision", auto_summaries)
+            self.assertIn("Lesson: Sharedterm infra decision", auto_summaries)
+            self.assertIn("Lesson: Sharedterm untagged global", auto_summaries)
+            self.assertNotIn("Lesson: Sharedterm f2fsimple note", auto_summaries)
+
+            global_hits = brain.recall(
+                "sharedterm",
+                limit=10,
+                scope="global",
+                global_root=global_root,
+            )
+            global_summaries = {item["summary"] for item in global_hits}
+            self.assertIn("Lesson: Sharedterm f2fsimple note", global_summaries)
+
 
 if __name__ == "__main__":
     unittest.main()
