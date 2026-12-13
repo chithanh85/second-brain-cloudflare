@@ -23,6 +23,15 @@ if (-not $env:SECOND_BRAIN_TOKEN) {
   throw 'SECOND_BRAIN_TOKEN is not available in process or user environment.'
 }
 
+$remoteUrl = $env:SECOND_BRAIN_REMOTE_URL
+if (-not $remoteUrl) {
+  $remoteUrl = [Environment]::GetEnvironmentVariable('SECOND_BRAIN_REMOTE_URL', 'User')
+  if ($remoteUrl) { $env:SECOND_BRAIN_REMOTE_URL = $remoteUrl }
+}
+if (-not $env:SECOND_BRAIN_REMOTE_URL) {
+  throw 'SECOND_BRAIN_REMOTE_URL is not available in process or user environment.'
+}
+
 $args = @($brainScript, 'sync')
 if ($Mode -eq 'pull') { $args += '--pull-only' }
 if ($Mode -eq 'push') { $args += '--push-only' }

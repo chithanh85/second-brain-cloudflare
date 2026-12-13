@@ -12,8 +12,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpHandler } from "agents/mcp";
 import { z } from "zod";
+import { handleOAuth, isOAuthRoute, type OAuthBindings } from "./oauth";
 
-export interface Env {
+export interface Env extends OAuthBindings {
   DB: D1Database;
   VECTORIZE: VectorizeIndex;
   AI: Ai;
@@ -68,7 +69,7 @@ class ValidationError extends Error {
 function isAuthorized(request: Request, env: Env): boolean {
   const authHeader = (request.headers.get("Authorization") || "").trim();
   const expectedToken = (env.AUTH_TOKEN || "").trim();
-  return authHeader === `Bearer ${expectedToken}`;
+  return expectedToken.length > 0 && authHeader === `Bearer ${expectedToken}`;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -825,7 +826,7 @@ function applyMMR(candidates: MMRCandidate[], lambda: number, topK: number): MMR
 
 // ─── MCP Server ───────────────────────────────────────────────────────────────
 
-function buildMcpServer(env: Env): McpServer {
+function buildMcpServer(env: Env, allowDelete = true): McpServer {
   const server = new McpServer({ name: "second-brain", version: "2.1.0" });
 
   // ── remember ────────────────────────────────────────────────────────────
@@ -1280,7 +1281,7 @@ function buildMcpServer(env: Env): McpServer {
   );
 
   // ── forget ───────────────────────────────────────────────────────────────
-  server.tool(
+  if (allowDelete) server.tool(
     "forget",
     "Delete an entry from your second brain by ID. Also removes all graph connections.",
     { id: z.string().describe("Entry ID from recall or list_recent") },
@@ -1452,6 +1453,15 @@ async function listSyncChanges(
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+
+    if (isOAuthRoute(url.pathname)) {
+      return handleOAuth(request, env, ctx, async (req, bindings, context) => {
+        const largeBodyResponse = rejectLargeBody(req);
+        if (largeBodyResponse) return largeBodyResponse;
+        context.waitUntil(ensureDatabase(bindings).catch((e) => console.error("Database initialization failed:", e)));
+        return createMcpHandler(buildMcpServer(bindings, false), { route: "/mcp/oauth" })(req, bindings, context);
+      });
+    }
 
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: CORS_HEADERS });

@@ -1,74 +1,75 @@
-# 🧠 Second Brain v2.1 — AI Memory trên Cloudflare Workers
+# 🧠 Second Brain v2.1 — Multilingual AI Memory Graph trên Cloudflare Workers
 
-> Fork từ [rahilp/second-brain-cloudflare](https://github.com/rahilp/second-brain-cloudflare) — đã tối ưu cho **tiếng Việt** và hướng dẫn tích hợp với **Antigravity** + **Codex**.
+![Second Brain v2.1](repo_banner.png)
 
-## Thay đổi so với bản gốc
+> Fork từ [rahilp/second-brain-cloudflare](https://github.com/rahilp/second-brain-cloudflare) — nâng cấp cho **tiếng Việt & đa ngôn ngữ**, **Memory Graph**, **Local ↔ Cloud Sync** và tích hợp chuẩn **OAuth 2.1 (Gemini Web)** cùng **Antigravity / Codex / Claude**.
 
-| Thành phần | Bản gốc | Fork này |
+---
+
+## Có gì mới & Thay đổi so với bản gốc
+
+| Thành phần | Bản gốc (v1.0) | Bản hiện tại (v2.1) |
 |---|---|---|
 | Embedding Model | `@cf/baai/bge-small-en-v1.5` | **`@cf/qwen/qwen3-embedding-0.6b`** |
-| Vector Dimensions | 384 | 1024 |
+| Vector Dimensions | 384 | **1024** |
 | Context Window | 512 tokens | **32K tokens** |
-| Ngôn ngữ | Chỉ English | **100+ ngôn ngữ** (bao gồm tiếng Việt) |
-| Instruction-aware | ❌ | ✅ |
-| Memory Graph | ❌ | ✅ Auto-link + Multi-hop recall |
-| Graceful Degradation | ❌ | ✅ SQL keyword fallback |
-| Advanced Recall | Basic | ✅ MMR, Recency weighting, Similarity cutoff |
+| Ngôn ngữ | Chỉ English | **100+ ngôn ngữ** (hỗ trợ tốt tiếng Việt) |
+| Memory Graph | ❌ | ✅ Auto-link (`>60%`), `link`, `connections`, multi-hop `recall` |
+| Graceful Degradation | ❌ | ✅ Vectorize lỗi → tự động fallback `LIKE` trên D1 |
+| Advanced Recall | Basic | ✅ Time-decay (`recency_weight`), MMR (`diversity`), `min_score` |
+| Local ↔ Cloud Replica | ❌ | ✅ Đồng bộ 2 chiều idempotent (`local/local_brain.py`, `/sync/*`) |
+| Gemini Web Auth | ❌ | ✅ **OAuth 2.1 + PKCE S256** tại `/mcp/oauth` (tách biệt `/mcp`) |
 | Phiên bản | 1.0.0 | **2.1.0** |
 
 ---
 
-## What's new in v2.1
+## Kiến trúc hệ thống (v2.1)
 
-### 🔄 Global Local ↔ Cloud Replica
-Global durable memories now synchronize bidirectionally between the Windows local store and this Cloudflare Worker. The local store remains primary; repo-scoped memories stay local-only. Sync is incremental and idempotent via stable memory IDs plus `sync_meta` cursors/tombstones.
-
-- Local client: `python local/local_brain.py sync`
-- Pull only: `python local/local_brain.py sync --pull-only`
-- Push only: `python local/local_brain.py sync --push-only`
-- Cloud endpoints: authenticated `GET /sync/changes` and `POST /sync/upsert`
-- Conflict rule: if both copies changed, local wins and is pushed with a newer revision timestamp.
-- Windows runner: `local/sync-second-brain.ps1` writes bounded operational logs under `%LOCALAPPDATA%\\SecondBrain\\sync.log` and reads `SECOND_BRAIN_TOKEN` from the process/user environment.
-- Recommended automation: run the sync runner every 15 minutes as the signed-in user; the token is never copied into the task arguments or repository.
-
-## What's new in v2.0
-
-### 🕸️ Memory Graph
-Memories tự động liên kết với nhau thành đồ thị tri thức. Khi lưu entry mới, hệ thống tìm các entries tương tự (>60% similarity) và tạo edges tự động. Khi gọi `recall`, tham số `hops` cho phép AI đi theo các liên kết để khám phá thông tin liên quan mà semantic search thuần không tìm thấy.
-
-### 🛡️ Graceful Degradation
-Nếu Cloudflare Vectorize bận hoặc lỗi, hệ thống tự động fallback về tìm kiếm từ khóa SQL trên D1. Endpoint `/health` (không cần auth) để monitoring.
-
-### 🎚️ Advanced Recall Controls
-- **Recency Weighting**: Cân bằng giữa semantic relevance và thời gian (`recency_weight`)
-- **MMR Diversity**: Đa dạng hóa kết quả, tránh trùng lặp (`diversity`)
-- **Similarity Cutoff**: Lọc bỏ kết quả có điểm thấp (`min_score`)
+```text
+AI Clients & Local Replica
+├── Gemini Web ───────────────► /mcp/oauth  (OAuth 2.1 + PKCE S256 · 6 tools, không có forget)
+│                               ├── /.well-known/oauth-authorization-server
+│                               ├── /.well-known/oauth-protected-resource/mcp/oauth
+│                               └── /oauth/{register,authorize,token} (KV + Rate Limit)
+├── Antigravity / Codex / Claude ► /mcp     (Bearer AUTH_TOKEN · đủ 7 MCP tools)
+├── Scripts / CI ───────────────► /capture, /list  (Bearer AUTH_TOKEN)
+├── Local Brain (local_brain.py)► /sync/changes, /sync/upsert (Bearer AUTH_TOKEN)
+└── Monitoring ─────────────────► /health   (Public · D1 + Graph + Vectorize status)
+                                    │
+                                    ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Cloudflare Worker (second-brain)                                          │
+│ ├── Workers AI (@cf/qwen/qwen3-embedding-0.6b) → 1024-dim embeddings      │
+│ ├── Cloudflare D1 (SQLite) → entries, edges (graph), sync_meta            │
+│ ├── Cloudflare Vectorize   → semantic search (fallback SQL LIKE nếu lỗi)  │
+│ └── Cloudflare KV + Rate Limiter → OAuth grants, tokens, 30 req/60s       │
+└───────────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
-## Kiến trúc
+## Tính năng chính
 
-```
-AI Client (Antigravity/Codex/Claude)
-    │
-    ▼ MCP Protocol (HTTP + SSE)
-┌─────────────────────────────────────┐
-│   Cloudflare Worker (second-brain)  │
-│   ├── /mcp    → MCP Server (7 tools)│
-│   ├── /capture → REST API          │
-│   ├── /list   → REST API           │
-│   └── /health → Health Check       │
-├─────────────────────────────────────┤
-│   Workers AI (qwen3-embedding)     │ ← Tạo embedding vector
-│   Cloudflare D1 (SQLite)           │ ← entries + edges (graph)
-│   Cloudflare Vectorize (1024-dim)  │ ← Semantic search
-│   ┌─ Graceful Degradation ────┐    │
-│   │  Vectorize lỗi → SQL LIKE │    │
-│   └───────────────────────────┘    │
-└─────────────────────────────────────┘
-```
+### 🔐 Gemini Web OAuth 2.1 (`/mcp/oauth`)
+- Tuân thủ MCP OAuth 2.1: Dynamic Client Registration (DCR), PKCE `S256`, audience-bound access token (1 giờ) và refresh token (30 ngày) qua `@cloudflare/workers-oauth-provider`.
+- Chỉ chấp nhận callback URI chính thức của Google (`oauth-redirect*.googleusercontent.com` đường dẫn `/r/*` hoặc `/a/*`), xác thực bằng **Owner Secret** riêng trên trang consent do Worker host (có cookie `__Host-oauth-consent-*`, kiểm tra `Origin` nghiêm ngặt và rate limiting 30 req/60s).
+- **Safe mode theo thiết kế:** Client OAuth dùng được `remember`, `recall`, `append`, `list_recent`, `link`, `connections`; tool xóa `forget` bị vô hiệu hóa trên `/mcp/oauth` và chỉ mở ở `/mcp` Bearer legacy.
+- Nếu chưa cấu hình đủ `OAUTH_KV`, `OAUTH_RATE_LIMITER`, `OAUTH_OWNER_SECRET` và `OAUTH_RESOURCE_URL`, nhánh `/mcp/oauth` tự fail-closed trả HTTP `503`. Xem hướng dẫn chi tiết tại [docs/GEMINI_OAUTH.md](docs/GEMINI_OAUTH.md).
 
-**Toàn bộ chạy trên Cloudflare free tier.** Không cần server riêng, không lo downtime.
+### 🔄 Đồng bộ 2 chiều Local ↔ Cloud (`v2.1`)
+- Đồng bộ các memory global giữa kho local và Cloudflare D1 theo cơ chế incremental/idempotent qua `sync_meta` (`updated_at`, `origin`, `deleted_at` tombstones).
+- Kho local là bản chính; các ghi chú theo scope repo riêng chỉ lưu ở local, không tự đẩy lên cloud chung.
+- Khi cả hai phía cùng sửa một ID, bản local thắng và được đẩy lên với timestamp mới hơn.
+- Lệnh CLI:
+  - Đồng bộ 2 chiều: `python local/local_brain.py sync`
+  - Chỉ kéo từ cloud: `python local/local_brain.py sync --pull-only`
+  - Chỉ đẩy lên cloud: `python local/local_brain.py sync --push-only`
+  - Runner Windows: [local/sync-second-brain.ps1](local/sync-second-brain.ps1) đọc `SECOND_BRAIN_TOKEN` và `SECOND_BRAIN_REMOTE_URL` từ environment và ghi log gọn tại `%LOCALAPPDATA%\SecondBrain\sync.log`.
+
+### 🕸️ Memory Graph & Advanced Recall (`v2.0`)
+- Tự động tạo edge 2 chiều giữa entry mới và các entry tương đồng (`score >= 0.6`, tối đa 3 liên kết).
+- `recall` hỗ trợ `hops` (`0–3` tầng đồ thị), `recency_weight` (time-decay theo nhóm tag `task`/`work`/`context`), `diversity` (MMR), và `min_score`.
+- Nếu Vectorize gặp sự cố, `recall` tự động fallback sang tìm kiếm từ khóa SQL `LIKE` trên D1 mà không làm gián đoạn luồng làm việc.
 
 ---
 
@@ -76,12 +77,13 @@ AI Client (Antigravity/Codex/Claude)
 
 ### Yêu cầu
 - Node.js 18+
-- Tài khoản Cloudflare (free tier đủ dùng)
+- Tài khoản Cloudflare (Free tier đáp ứng tốt cho sử dụng cá nhân)
+- Python 3.10+ (tùy chọn cho `local/local_brain.py` và regression test trình duyệt)
 
-### Các bước
+### Các bước triển khai cơ bản
 
 ```bash
-# 1. Clone repo
+# 1. Clone repo & cài dependencies
 git clone https://github.com/chithanh85/second-brain-cloudflare.git
 cd second-brain-cloudflare
 npm install
@@ -89,243 +91,163 @@ npm install
 # 2. Đăng nhập Cloudflare
 npx wrangler login
 
-# 3. Tạo database D1
+# 3. Tạo database D1 & Vectorize index (1024 dimensions cho qwen3-embedding-0.6b)
 npm run db:create
-# → Copy database_id từ output, paste vào wrangler.toml → [[d1_databases]] → database_id
-
-# 4. Tạo Vectorize index (1024 dimensions cho qwen3-embedding)
 npm run vectors:create
+# → Cập nhật database_id của bạn vào wrangler.toml
 
-# 5. Migrate schema lên remote (bao gồm bảng edges cho Memory Graph)
+# 4. Migrate schema lên D1 remote
 npm run db:migrate:remote
 
-# 6. Đặt token bảo mật
-"your-secret-token-here" | npx wrangler secret put AUTH_TOKEN
+# 5. Đặt token cho legacy /mcp, REST API và Local Sync
+npx wrangler secret put AUTH_TOKEN
 
-# 7. Deploy
+# 6. Cấu hình OAuth trong wrangler.toml:
+#    - Chỉ dùng legacy (/mcp, REST, Sync): xóa các block [vars] (OAUTH_RESOURCE_URL),
+#      [[kv_namespaces]] (OAUTH_KV) và [[ratelimits]] (OAUTH_RATE_LIMITER) khỏi wrangler.toml.
+#    - Nếu bật Gemini Web OAuth: tạo OAUTH_KV riêng, cập nhật id + OAUTH_RESOURCE_URL của bạn và đặt secret:
+npx wrangler secret put OAUTH_OWNER_SECRET
+
+# 7. Deploy Worker (hoặc copy ra wrangler.local.toml đã gitignore và chạy npm run deploy:local)
 npm run deploy
 ```
 
-Sau khi deploy thành công, bạn sẽ nhận được URL dạng:
-```
-https://second-brain.<your-subdomain>.workers.dev
-```
+URL sau khi deploy có dạng `https://second-brain.<your-subdomain>.workers.dev`. Xem thêm runbook kích hoạt OAuth đầy đủ trong [docs/GEMINI_OAUTH.md](docs/GEMINI_OAUTH.md).
 
 ---
 
 ## Tích hợp với AI Client
 
-### Antigravity (VS Code)
+### Gemini Web (OAuth 2.1 — không dùng Bearer token tĩnh)
+1. Trong Gemini Web (Connected Apps / Custom MCP), nhập URL:
+   `https://second-brain.<your-subdomain>.workers.dev/mcp/oauth`
+2. Để trống **OAuth Client ID** và **Client Secret** để Gemini tự đăng ký qua DCR.
+3. Trình duyệt chuyển tới trang consent của Worker — kiểm tra đúng domain Worker của bạn, nhập `OAUTH_OWNER_SECRET` và bấm **Authorize**.
 
-Mở file `~/.gemini/antigravity/mcp_config.json` và thêm:
+Chi tiết bảo mật, xử lý lỗi consent (`OAUTH_BROWSER_SESSION`, `OAUTH_CONSENT_EXPIRED`) và quy trình kiểm chứng xem tại [docs/GEMINI_OAUTH.md](docs/GEMINI_OAUTH.md).
 
-```json
-{
-  "mcpServers": {
-    "second-brain": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://second-brain.<your-subdomain>.workers.dev/mcp",
-        "--header",
-        "Authorization:Bearer <your-auth-token>"
-      ]
+### Antigravity / Codex / Claude Desktop (Legacy Bearer `/mcp`)
+
+- **Antigravity (`~/.gemini/antigravity/mcp_config.json`)** hoặc **Claude Desktop (`claude_desktop_config.json`)**:
+  ```json
+  {
+    "mcpServers": {
+      "second-brain": {
+        "command": "npx",
+        "args": [
+          "-y",
+          "mcp-remote",
+          "https://second-brain.<your-subdomain>.workers.dev/mcp",
+          "--header",
+          "Authorization:Bearer <your-auth-token>"
+        ]
+      }
     }
   }
-}
-```
+  ```
+- **Codex CLI (`~/.codex/config.toml`)**:
+  ```toml
+  [mcp_servers.second-brain]
+  command = "npx"
+  args = [
+    "-y",
+    "mcp-remote",
+    "https://second-brain.<your-subdomain>.workers.dev/mcp",
+    "--header",
+    "Authorization:Bearer <your-auth-token>"
+  ]
+  ```
 
-Restart Antigravity để áp dụng. Sau đó AI sẽ tự động có thêm 7 tools:
-- `remember` — Lưu ghi chú (auto-link với entries tương tự)
-- `recall` — Tìm kiếm ngữ nghĩa (hỗ trợ multi-hop, MMR, recency)
-- `append` — Cập nhật ghi chú đã có
-- `list_recent` — Liệt kê gần nhất
-- `forget` — Xóa ghi chú (cascade delete edges)
-- `link` — Tạo liên kết thủ công giữa 2 entries
-- `connections` — Xem danh sách liên kết của entry
-
-### Codex (OpenAI CLI)
-
-Mở file `~/.codex/config.toml` và thêm:
-
-```toml
-[mcp_servers.second-brain]
-command = "npx"
-args = [
-  "-y",
-  "mcp-remote",
-  "https://second-brain.<your-subdomain>.workers.dev/mcp",
-  "--header",
-  "Authorization:Bearer <your-auth-token>"
-]
-```
-
-Restart Codex để áp dụng.
-
-### Claude Desktop
-
-Mở file `claude_desktop_config.json` và thêm:
-
-```json
-{
-  "mcpServers": {
-    "second-brain": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://second-brain.<your-subdomain>.workers.dev/mcp",
-        "--header",
-        "Authorization:Bearer <your-auth-token>"
-      ]
-    }
-  }
-}
-```
+Có thể tham khảo thêm mẫu system prompt cho agent tại [CLAUDE_INSTRUCTIONS.md](CLAUDE_INSTRUCTIONS.md).
 
 ---
 
-## Sử dụng
+## MCP Tools & REST API
 
-### Qua MCP (AI tự động gọi)
+### MCP Tools
 
-Khi đã config xong, AI sẽ tự động sử dụng các tools. Ví dụ:
+| Tool | Tham số chính | OAuth (`/mcp/oauth`) | Legacy (`/mcp`) | Mô tả |
+|---|---|---|---|---|
+| `remember` | `content`, `tags?`, `source?` | ✅ | ✅ | Lưu ghi chú mới, chặn trùng lặp (`>=95%`), cảnh báo (`>=85%`), auto-link (`>=60%`) |
+| `recall` | `query`, `topK?`, `tag?`, `hops?`, `recency_weight?`, `diversity?`, `min_score?` | ✅ | ✅ | Tìm kiếm ngữ nghĩa + duyệt đồ thị + MMR + fallback SQL |
+| `append` | `id`, `addition` | ✅ | ✅ | Nối cập nhật có timestamp vào ghi chú đã có |
+| `list_recent` | `n?`, `tag?` | ✅ | ✅ | Liệt kê ghi chú mới nhất, tùy chọn lọc tag |
+| `link` | `source_id`, `target_id`, `relation?` | ✅ | ✅ | Tạo cạnh đồ thị (`related`, `extends`, `contradicts`, `depends_on`) |
+| `connections` | `id`, `depth?` (`1–3`) | ✅ | ✅ | Xem các ghi chú liên kết quanh một node |
+| `forget` | `id` | ❌ | ✅ | Xóa ghi chú, vector và edges (khóa trên OAuth) |
 
-- Bạn nói: *"Nhớ giúp tôi: API backend dùng port 3000"*
-  → AI gọi `remember` lưu lại → tự động link đến entries liên quan (nếu có)
-
-- Bạn hỏi: *"Backend dùng port mấy?"*
-  → AI gọi `recall` tìm và trả lời
-
-- Bạn nói: *"Tìm tất cả quyết định liên quan đến kiến trúc"*
-  → AI gọi `recall` với `hops=1` để mở rộng kết quả qua đồ thị
-
-- Bạn nói: *"Liên kết ghi chú A với ghi chú B"*
-  → AI gọi `link` tạo edge giữa 2 entries
-
-- Bạn nói: *"Ghi chú X liên quan đến những gì?"*
-  → AI gọi `connections` để xem đồ thị
-
-### Qua REST API (tích hợp script/CI)
+### REST & Sync Endpoints
 
 ```bash
-# Lưu ghi chú
-curl -X POST https://second-brain.<subdomain>.workers.dev/capture \
-  -H "Authorization: Bearer <token>" \
+# Lưu ghi chú qua REST
+curl -X POST https://second-brain.<your-subdomain>.workers.dev/capture \
+  -H "Authorization: Bearer <your-auth-token>" \
   -H "Content-Type: application/json" \
   -d '{"content": "Nội dung ghi chú", "tags": ["tag1"], "source": "api"}'
 
-# Liệt kê
-curl https://second-brain.<subdomain>.workers.dev/list?n=10 \
-  -H "Authorization: Bearer <token>"
+# Liệt kê ghi chú gần nhất
+curl "https://second-brain.<your-subdomain>.workers.dev/list?n=10" \
+  -H "Authorization: Bearer <your-auth-token>"
 
 # Health check (không cần auth)
-curl https://second-brain.<subdomain>.workers.dev/health
+curl https://second-brain.<your-subdomain>.workers.dev/health
 ```
 
----
-
-## MCP Tools chi tiết
-
-| Tool | Tham số | Mô tả |
-|---|---|---|
-| `remember` | `content` (bắt buộc), `tags?`, `source?` | Lưu ghi chú mới. Tự phát hiện trùng lặp (>95% block, >85% cảnh báo). **Auto-link** với entries tương tự (>60%) |
-| `recall` | `query` (bắt buộc), `topK?` (5), `tag?`, `hops?` (0), `recency_weight?` (0.3), `diversity?` (0), `min_score?` (0) | Tìm kiếm ngữ nghĩa. Hỗ trợ multi-hop graph traversal, MMR diversity, recency weighting, similarity cutoff |
-| `append` | `id` (bắt buộc), `addition` (bắt buộc) | Thêm thông tin vào entry đã có, giữ nguyên nội dung cũ + timestamp update |
-| `list_recent` | `n?` (10), `tag?` | Liệt kê entries theo thời gian, có thể lọc theo tag |
-| `forget` | `id` (bắt buộc) | Xóa entry, vectors, và tất cả graph edges liên quan |
-| `link` | `source_id`, `target_id`, `relation?` ("related") | Tạo liên kết thủ công giữa 2 entries. Relations: `related`, `extends`, `contradicts`, `depends_on` |
-| `connections` | `id` (bắt buộc), `depth?` (1, max 3) | Xem danh sách entries liên kết trong đồ thị tri thức |
-
-### Recall Parameters chi tiết
-
-| Tham số | Type | Default | Mô tả |
-|---|---|---|---|
-| `hops` | int | 0 | Số tầng duyệt đồ thị (0 = chỉ semantic, 1-3 = mở rộng qua connections) |
-| `recency_weight` | float | 0.3 | Trọng số thời gian (0 = pure semantic, 1 = chỉ ưu tiên mới) |
-| `diversity` | float | 0 | MMR diversity (0 = tắt, 0.3-0.5 = cân bằng, 1 = max đa dạng) |
-| `min_score` | float | 0 | Ngưỡng similarity tối thiểu (0 = không lọc) |
-
----
-
-## Tại sao dùng Qwen3-Embedding?
-
-`qwen3-embedding-0.6b` được chọn sau khi benchmark với `bge-m3` vì:
-
-1. **MTEB score cao hơn ~7-8%** — Semantic search chính xác hơn
-2. **32K context window** — Ghi chú dài không bị cắt (bge-m3 chỉ 8K)
-3. **Instruction-aware** — Có thể thêm task-specific prompt để tăng chất lượng
-4. **Matryoshka Representation Learning (MRL)** — Linh hoạt dimensions (32–1024)
-5. **100+ ngôn ngữ** — Tiếng Việt, tiếng Anh, tiếng Nhật, tiếng Hàn...
-6. **Cùng giá với bge-m3** — $0.012/1M tokens, 1,075 neurons/1M tokens
-
-### So sánh các model Cloudflare Workers AI
-
-| Model | Dimensions | Context | Ngôn ngữ | Ghi chú |
-|---|---|---|---|---|
-| `bge-small-en-v1.5` | 384 | 512 | English only | Mặc định bản gốc |
-| `bge-m3` | 1024 | 8K | 100+ ngôn ngữ | Rất tốt, battle-tested |
-| **`qwen3-embedding-0.6b`** | 32–1024 | **32K** | **100+ ngôn ngữ** | ⭐ **Dùng trong fork này** |
-| `embeddinggemma-300m` | — | — | 100+ ngôn ngữ | Google Gemma |
-
----
-
-## Health Check & Monitoring
-
-Endpoint `/health` (không yêu cầu auth) trả về trạng thái hệ thống:
+Ví dụ output `/health`:
 
 ```json
 {
-  "status": "healthy",
-  "version": "2.0.0",
-  "timestamp": "2026-08-12T10:00:00.000Z",
+  "version": "2.1.0",
+  "timestamp": "2026-12-13T10:00:00.000Z",
   "database": { "ok": true, "entries_count": 42 },
   "graph": { "ok": true, "edges_count": 15 },
-  "vectorize": { "ok": true }
+  "vectorize": { "ok": true },
+  "status": "healthy"
 }
 ```
 
-Trạng thái:
-- `healthy` — D1 + Vectorize đều hoạt động
-- `degraded` — D1 OK nhưng Vectorize lỗi (auto-fallback keyword search)
-- `error` — D1 cũng lỗi
-
 ---
 
-## Test local (trước khi deploy)
+## Kiểm thử & Phát triển local
 
-```bash
-# Tạo file .dev.vars với nội dung:
-# AUTH_TOKEN=test-token-local
+### Bộ test tự động (offline, cô lập, không chạm dữ liệu production)
 
-# Migrate schema local (bao gồm bảng edges)
+```powershell
+# TypeScript typecheck
+npm run check
+
+# Regression test cho Local Brain & bidirectional sync
+npm run test:local
+
+# OAuth integration tests trên Miniflare (DCR, PKCE, consent, token, isolation, rate limit)
+npm run test:oauth
+
+# Real-browser Microsoft Edge regression test (kiểm tra đa hop redirect & CSP)
+# Yêu cầu Python: pip install playwright cryptography (và đã cài Microsoft Edge)
+npm run test:oauth:browser
+```
+
+### Chạy dev server với Wrangler
+
+```powershell
+# Tạo .dev.vars với AUTH_TOKEN=test-token-local (và các biến OAuth test nếu cần)
 npm run db:migrate
-
-# Chạy dev server (cần Cloudflare auth vì AI + Vectorize chạy remote)
 npx wrangler dev --experimental-vectorize-bind-to-prod
-
-# Test health
-curl http://127.0.0.1:8787/health
-
-# Test capture
-Invoke-RestMethod -Uri "http://127.0.0.1:8787/capture" `
-  -Method POST `
-  -Headers @{"Authorization"="Bearer test-token-local"; "Content-Type"="application/json"} `
-  -Body '{"content": "Test tieng Viet", "tags": ["test"], "source": "api"}'
 ```
 
 ---
 
 ## Stack
 
-| Service | Vai trò | Chi phí |
-|---|---|---|
-| Cloudflare Workers | Runtime serverless | Free (100k req/ngày) |
-| Cloudflare D1 | SQLite database (entries + edges) | Free (5GB) |
-| Cloudflare Vectorize | Vector search index | Free (30M vector dimensions) |
-| Workers AI (qwen3-embedding) | Text → Embedding | Free (10k neurons/ngày) |
-| MCP TypeScript SDK | Giao thức MCP | Open source |
+| Service / Thư viện | Vai trò |
+|---|---|
+| Cloudflare Workers | Runtime serverless |
+| Cloudflare D1 | SQLite (`entries`, `edges`, `sync_meta`) |
+| Cloudflare Vectorize | Vector search index (1024-dim, cosine) |
+| Workers AI (`@cf/qwen/qwen3-embedding-0.6b`) | Text → Embedding đa ngôn ngữ (32K context) |
+| Cloudflare KV (`OAUTH_KV`) | Lưu client DCR, consent transaction, grant & token |
+| Workers Rate Limiting | Giới hạn 30 req/60s theo IP và route trên endpoint OAuth |
+| `@cloudflare/workers-oauth-provider` + MCP SDK | OAuth 2.1 Server + MCP HTTP/SSE handler |
 
 ---
 

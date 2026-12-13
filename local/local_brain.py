@@ -44,7 +44,7 @@ if (sys.stdout.encoding or "").lower() != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
 
 VALID_SCOPES = ("auto", "repo", "global")
-DEFAULT_REMOTE_URL = "https://second-brain.chithanh85.workers.dev"
+DEFAULT_REMOTE_URL = ""
 SYNC_STATE_FILE = "sync-state.json"
 SYNC_BATCH_SIZE = 3
 MEMORY_ID_RE = re.compile(r"^\*\*Memory ID:\*\*[ \t]*(\S+)[ \t]*(?:\r?\n)?", re.MULTILINE)
@@ -484,7 +484,9 @@ def _save_sync_state(store, state):
 
 
 def _remote_request(method, path, token, base_url=None, payload=None, query=None, timeout=30):
-    base = (base_url or os.environ.get("SECOND_BRAIN_REMOTE_URL") or DEFAULT_REMOTE_URL).rstrip("/")
+    base = (base_url or os.environ.get("SECOND_BRAIN_REMOTE_URL") or DEFAULT_REMOTE_URL).strip().rstrip("/")
+    if not base:
+        raise ValueError("SECOND_BRAIN_REMOTE_URL or --remote-url is required for remote sync.")
     url = f"{base}{path}"
     if query:
         url += "?" + urllib_parse.urlencode(query)

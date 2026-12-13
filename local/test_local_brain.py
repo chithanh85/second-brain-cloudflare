@@ -255,6 +255,15 @@ class LocalBrainSyncTests(unittest.TestCase):
             global_summaries = {item["summary"] for item in global_hits}
             self.assertIn("Lesson: Sharedterm f2fsimple note", global_summaries)
 
+    def test_remote_request_requires_configured_url(self):
+        previous = os.environ.pop("SECOND_BRAIN_REMOTE_URL", None)
+        try:
+            with self.assertRaisesRegex(ValueError, "SECOND_BRAIN_REMOTE_URL"):
+                brain._remote_request("GET", "/sync/changes", "test-token")
+        finally:
+            if previous is not None:
+                os.environ["SECOND_BRAIN_REMOTE_URL"] = previous
+
 
 if __name__ == "__main__":
     unittest.main()

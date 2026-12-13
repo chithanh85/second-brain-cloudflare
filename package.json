@@ -5,20 +5,25 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:local": "wrangler deploy -c wrangler.local.toml",
     "db:create": "wrangler d1 create second-brain-db",
     "db:migrate": "wrangler d1 execute second-brain-db --file=schema.sql",
     "db:migrate:remote": "wrangler d1 execute second-brain-db --remote --file=schema.sql",
     "vectors:create": "wrangler vectorize create second-brain-vectors --dimensions=1024 --metric=cosine",
     "check": "tsc --noEmit",
+    "test:oauth": "wrangler deploy --dry-run --outdir .wrangler/oauth-build && node --test tests/oauth.test.mjs",
+    "test:oauth:browser": "wrangler deploy --dry-run --outdir .wrangler/oauth-build && python tests/oauth_browser.test.py",
     "test:local": "python -m unittest local.test_local_brain -v"
   },
   "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.2",
     "@modelcontextprotocol/sdk": "^1.0.0",
     "agents": "^0.12.4",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260812.1",
+    "miniflare": "4.20260730.0",
     "typescript": "^5.5.0",
     "wrangler": "^4.121.0"
   }

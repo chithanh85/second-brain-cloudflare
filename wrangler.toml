@@ -9,7 +9,7 @@ compatibility_flags = ["nodejs_compat"]
 [[d1_databases]]
 binding = "DB"
 database_name = "second-brain-db"
-database_id = "7360255f-5f50-4801-8a11-57aff3820729"
+database_id = "<your-d1-database-id>"
 
 [[vectorize]]
 binding = "VECTORIZE"
@@ -19,3 +19,15 @@ index_name = "second-brain-vectors"
 
 [ai]
 binding = "AI"
+
+[vars]
+OAUTH_RESOURCE_URL = "https://second-brain.<your-subdomain>.workers.dev/mcp/oauth"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "<your-oauth-kv-namespace-id>"
+
+[[ratelimits]]
+name = "OAUTH_RATE_LIMITER"
+namespace_id = "78361213"
+simple = { limit = 30, period = 60 }
