@@ -516,7 +516,7 @@ def main() -> int:
             )
             assert mcp_status == 200, f"MCP tools/list failed: {mcp_status} {mcp_raw!r}"
             tools = [t["name"] for t in parse_mcp_payload(mcp_headers, mcp_raw)["result"]["tools"]]
-            assert sorted(tools) == ["append", "connections", "link", "list_recent", "recall", "remember"], tools
+            assert sorted(tools) == ["append", "connections", "get", "link", "list_recent", "recall", "remember"], tools
 
             # Case 2: Deny + Multi-Hop Redirect Chain
             clear_recorded_hops(mf_port)

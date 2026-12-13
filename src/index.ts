@@ -49,6 +49,12 @@ const MAX_HOPS = 3;
 const MAX_CONNECTIONS_DEPTH = 3;
 const MAX_SYNC_BATCH_SIZE = 25;
 const MAX_SYNC_ID_CHARS = 160;
+const RECALL_SNIPPET_MAX_CHARS = 1_500;
+const RECALL_HOP_SNIPPET_MAX_CHARS = 300;
+const RECALL_RESPONSE_MAX_CHARS = 12_000;
+const LIST_RECENT_SNIPPET_MAX_CHARS = 1_500;
+const LIST_RECENT_RESPONSE_MAX_CHARS = 12_000;
+const TRUNCATION_SUFFIX = "\n...[truncated — call get(id) for full content]";
 
 // Edge relation types
 const VALID_RELATIONS = ["related", "extends", "contradicts", "depends_on"] as const;
@@ -176,6 +182,48 @@ function toolText(text: string) {
 function toolValidationError(error: unknown) {
   if (error instanceof ValidationError) return toolText(error.message);
   throw error;
+}
+
+function truncateSnippet(text: string, maxChars: number): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) return { text, truncated: false };
+  let cut = maxChars;
+  if (cut > 0) {
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  return { text: text.slice(0, cut) + TRUNCATION_SUFFIX, truncated: true };
+}
+
+function packWithinBudget(
+  blocks: string[],
+  maxChars: number,
+  omittedNotice: (omitted: number) => string,
+  allowOversizeFirst = true
+): { text: string; omitted: number } {
+  if (!blocks.length) return { text: "", omitted: 0 };
+  const kept: string[] = [];
+  let used = 0;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const separatorLen = kept.length > 0 ? 2 : 0;
+    const remainingCount = blocks.length - (i + 1);
+    const reserve = remainingCount > 0 ? omittedNotice(remainingCount).length : 0;
+    const nextLen = used + separatorLen + block.length;
+
+    if ((kept.length > 0 || !allowOversizeFirst) && nextLen + reserve > maxChars) {
+      const omitted = blocks.length - i;
+      if (kept.length === 0) {
+        const notice = omittedNotice(omitted).trimStart();
+        return { text: notice.length <= maxChars ? notice : "", omitted };
+      }
+      return { text: kept.join("\n\n") + omittedNotice(omitted), omitted };
+    }
+    kept.push(block);
+    used = nextLen;
+  }
+
+  return { text: kept.join("\n\n"), omitted: 0 };
 }
 
 async function embedMany(texts: string[], env: Env): Promise<number[][]> {
@@ -827,7 +875,7 @@ function applyMMR(candidates: MMRCandidate[], lambda: number, topK: number): MMR
 // ─── MCP Server ───────────────────────────────────────────────────────────────
 
 function buildMcpServer(env: Env, allowDelete = true): McpServer {
-  const server = new McpServer({ name: "second-brain", version: "2.1.0" });
+  const server = new McpServer({ name: "second-brain", version: "2.2.0" });
 
   // ── remember ────────────────────────────────────────────────────────────
   server.tool(
@@ -838,6 +886,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       tags: z.array(z.string().min(1).max(MAX_TAG_CHARS)).max(MAX_TAGS).optional().describe("Optional tags for filtering"),
       source: z.string().max(MAX_SOURCE_CHARS).optional().describe("Origin: phone, browser, voice, claude"),
     },
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async ({ content, tags, source }) => {
       let c: string;
       let t: string[];
@@ -932,6 +981,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       id: z.string().describe("Entry ID to append to — from recall or list_recent"),
       addition: z.string().min(1).max(MAX_ADDITION_CHARS).describe("The new information to add to the existing entry"),
     },
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async ({ id, addition }) => {
       const row = await env.DB.prepare(
         `SELECT id, content, tags, source FROM entries WHERE id = ?`
@@ -985,6 +1035,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       diversity: z.number().min(0).max(1).default(0).describe("MMR diversity (0 = off, 0.3-0.5 = balanced, 1 = max diversity)"),
       min_score: z.number().min(0).max(1).default(0).describe("Minimum similarity cutoff (0 = no filter)"),
     },
+    { readOnlyHint: true, openWorldHint: false },
     async ({ query, topK, tag, hops, recency_weight, diversity, min_score }) => {
       let q: string;
       let requestedTag: string | undefined;
@@ -1121,7 +1172,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       // ── Format seed results ──
       const parts: string[] = [];
 
-      const seedText = selected.map((m, i) => {
+      const seedBlocks = selected.map((m, i) => {
         const meta = m.metadata as Record<string, any>;
         const parentId = (meta?.parentId ?? m.id) as string;
         const row = d1Map.get(parentId);
@@ -1133,21 +1184,31 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
           const tags = safeJsonArray(row.tags);
           const tagList = tags.length ? ` [${tags.join(", ")}]` : "";
           const src = row.source ? ` · ${row.source as string}` : "";
-          return `${i + 1}. [${date}${src}${tagList}] (${degraded ? "keyword" : `${score}%`} match)${updateLabel}\nID: ${parentId}\n${row.content as string}`;
+          const snippet = truncateSnippet(String(row.content ?? ""), RECALL_SNIPPET_MAX_CHARS).text;
+          return `${i + 1}. [${date}${src}${tagList}] (${degraded ? "keyword" : `${score}%`} match)${updateLabel}\nID: ${parentId}\n${snippet}`;
         }
 
         const date = meta?.created_at ? new Date(meta.created_at as number).toLocaleDateString() : "?";
         const tagList = Array.isArray(meta?.tags) && meta.tags.length ? ` [${(meta.tags as string[]).join(", ")}]` : "";
         const src = meta?.source ? ` · ${meta.source}` : "";
         const chunkLabel = meta?.totalChunks > 1 ? ` (chunk ${meta.chunkIndex + 1}/${meta.totalChunks})` : "";
-        return `${i + 1}. [${date}${src}${tagList}] (${score}% match)${chunkLabel}${updateLabel}\n${meta?.content ?? ""}`;
-      }).join("\n\n");
+        const snippet = truncateSnippet(String(meta?.content ?? ""), RECALL_SNIPPET_MAX_CHARS).text;
+        return `${i + 1}. [${date}${src}${tagList}] (${score}% match)${chunkLabel}${updateLabel}\nID: ${parentId}\n${snippet}`;
+      });
 
-      parts.push(seedText);
+      const degradedNotice = degraded ? "\n[⚠ Vectorize unavailable — results from keyword fallback]" : "";
+      const totalBudget = RECALL_RESPONSE_MAX_CHARS - (degradedNotice ? degradedNotice.length + 1 : 0);
 
-      // ── Format hop results (if any) ──
-      if (hopEntries.length) {
-        const hopTexts = hopEntries
+      const seedPacked = packWithinBudget(
+        seedBlocks,
+        totalBudget,
+        (n) => `\n\n[truncated: ${n} additional result(s) omitted — narrow query or call get(id)]`
+      );
+      parts.push(seedPacked.text);
+
+      // ── Format hop results (if any and within budget) ──
+      if (hopEntries.length && seedPacked.omitted === 0) {
+        const hopBlocks = hopEntries
           .sort((a, b) => b.score - a.score)
           .slice(0, topK)
           .map((h, i) => {
@@ -1157,20 +1218,63 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
             const tags = safeJsonArray(row.tags);
             const tagList = tags.length ? ` [${tags.join(", ")}]` : "";
             const src = row.source ? ` · ${row.source as string}` : "";
-            return `  ↳ ${i + 1}. [${date}${src}${tagList}] (hop ${h.hop}, ${(h.score * 100).toFixed(0)}% graph score)\n  ID: ${h.id}\n  ${(row.content as string).slice(0, 300)}${(row.content as string).length > 300 ? "..." : ""}`;
+            const snippet = truncateSnippet(String(row.content ?? ""), RECALL_HOP_SNIPPET_MAX_CHARS).text;
+            return `  ↳ ${i + 1}. [${date}${src}${tagList}] (hop ${h.hop}, ${(h.score * 100).toFixed(0)}% graph score)\n  ID: ${h.id}\n  ${snippet}`;
           })
-          .filter(Boolean);
+          .filter((item): item is string => Boolean(item));
 
-        if (hopTexts.length) {
-          parts.push(`\n── Connected memories (via graph, ${hops} hop${hops > 1 ? "s" : ""}) ──\n${hopTexts.join("\n\n")}`);
+        if (hopBlocks.length) {
+          const hopHeader = `\n── Connected memories (via graph, ${hops} hop${hops > 1 ? "s" : ""}) ──\n`;
+          const remainingBudget = totalBudget - seedPacked.text.length - hopHeader.length - 1;
+          if (remainingBudget > 0) {
+            const hopPacked = packWithinBudget(
+              hopBlocks,
+              remainingBudget,
+              (n) => `\n\n[truncated: ${n} additional connected memory(ies) omitted]`,
+              false
+            );
+            if (hopPacked.text) {
+              parts.push(`${hopHeader}${hopPacked.text}`);
+            }
+          }
         }
       }
 
-      if (degraded) {
-        parts.push("\n[⚠ Vectorize unavailable — results from keyword fallback]");
+      if (degradedNotice) {
+        parts.push(degradedNotice);
       }
 
       return { content: [{ type: "text", text: parts.join("\n") }] };
+    }
+  );
+
+  // ── get ──────────────────────────────────────────────────────────────────
+  server.tool(
+    "get",
+    "Retrieve the full, untruncated content and metadata of a single memory entry by ID.",
+    { id: z.string().min(1).max(MAX_SYNC_ID_CHARS).describe("Entry ID from recall, list_recent, or connections") },
+    { readOnlyHint: true, openWorldHint: false },
+    async ({ id }) => {
+      let entryId: string;
+      try {
+        entryId = assertText(id, "id", MAX_SYNC_ID_CHARS);
+      } catch (e) {
+        return toolValidationError(e);
+      }
+
+      const row = await env.DB.prepare(
+        `SELECT id, content, tags, source, created_at FROM entries WHERE id = ?`
+      ).bind(entryId).first() as Record<string, unknown> | null;
+
+      if (!row) {
+        return toolText(`No entry found with ID: ${entryId}`);
+      }
+
+      const date = typeof row.created_at === "number" ? new Date(row.created_at).toLocaleDateString() : "?";
+      const tags = safeJsonArray(row.tags);
+      const tagStr = tags.length ? ` · ${tags.join(", ")}` : "";
+      const src = row.source ? ` · ${String(row.source)}` : "";
+      return toolText(`[${date}${src}${tagStr}]\nID: ${row.id as string}\n${row.content as string}`);
     }
   );
 
@@ -1183,6 +1287,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       target_id: z.string().describe("Second entry ID"),
       relation: z.enum(VALID_RELATIONS).default("related").describe("Relationship type: related, extends, contradicts, depends_on"),
     },
+    { readOnlyHint: false, openWorldHint: false },
     async ({ source_id, target_id, relation }) => {
       if (source_id === target_id) {
         return toolText("Cannot link an entry to itself.");
@@ -1219,6 +1324,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       id: z.string().describe("Entry ID to explore connections for"),
       depth: z.number().int().min(1).max(MAX_CONNECTIONS_DEPTH).default(1).describe("How many hops to traverse (1 = direct, 2-3 = extended)"),
     },
+    { readOnlyHint: true, openWorldHint: false },
     async ({ id, depth }) => {
       // Verify entry exists
       const entry = await env.DB.prepare(
@@ -1250,6 +1356,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       n: z.number().int().min(1).max(50).default(10),
       tag: z.string().min(1).max(MAX_TAG_CHARS).optional(),
     },
+    { readOnlyHint: true, openWorldHint: false },
     async ({ n, tag }) => {
       let requestedTag: string | undefined;
       try {
@@ -1269,14 +1376,20 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
         return { content: [{ type: "text", text: "No entries found." }] };
       }
 
-      const text = (results as Record<string, any>[]).map((row, i) => {
+      const rowBlocks = (results as Record<string, any>[]).map((row, i) => {
         const date = new Date(row.created_at as number).toLocaleDateString();
         const tags = safeJsonArray(row.tags);
         const tagStr = tags.length ? ` · ${tags.join(", ")}` : "";
-        return `${i + 1}. [${date} · ${row.source}${tagStr}]\nID: ${row.id as string}\n${row.content}`;
-      }).join("\n\n");
+        const snippet = truncateSnippet(String(row.content ?? ""), LIST_RECENT_SNIPPET_MAX_CHARS).text;
+        return `${i + 1}. [${date} · ${row.source}${tagStr}]\nID: ${row.id as string}\n${snippet}`;
+      });
 
-      return { content: [{ type: "text", text }] };
+      const packed = packWithinBudget(
+        rowBlocks,
+        LIST_RECENT_RESPONSE_MAX_CHARS,
+        (omitted) => `\n\n[truncated: ${omitted} additional entr${omitted === 1 ? "y" : "ies"} omitted — lower n or call get(id)]`
+      );
+      return { content: [{ type: "text", text: packed.text }] };
     }
   );
 
@@ -1285,6 +1398,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
     "forget",
     "Delete an entry from your second brain by ID. Also removes all graph connections.",
     { id: z.string().describe("Entry ID from recall or list_recent") },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ id }) => {
       const row = await env.DB.prepare(
         `SELECT vector_ids, source FROM entries WHERE id = ?`
@@ -1474,7 +1588,7 @@ export default {
     // ── GET /health (no auth — for monitoring) ──
     if (url.pathname === "/health" && request.method === "GET") {
       const health: Record<string, unknown> = {
-        version: "2.1.0",
+        version: "2.2.0",
         timestamp: new Date().toISOString(),
       };
 

@@ -3,8 +3,8 @@
 ## Architecture
 
 - **Legacy clients:** `/mcp` and REST/sync endpoints (`/capture`, `/list`, `/sync/changes`, `/sync/upsert`) continue to use static Bearer `AUTH_TOKEN`.
-- **Gemini Web (`/mcp/oauth`):** Uses `@cloudflare/workers-oauth-provider` (`1.4.2`) with Authorization Code + PKCE (`S256`), Dynamic Client Registration (DCR), audience-bound access tokens (1h TTL), and rotating refresh tokens (30d TTL).
-- **Scoped permissions:** OAuth clients share the existing D1, Vectorize, Workers AI, and sync storage and can call `recall`, `remember`, `append`, `link`, `connections`, and `list_recent`. Destructive deletion (`forget`) is intentionally disabled for OAuth clients.
+- **Gemini Web (`/mcp/oauth`):** Uses `@cloudflare/workers-oauth-provider` (`1.4.2`) with Authorization Code + PKCE (`S256`), Dynamic Client Registration (DCR, 180-day TTL auto-renewed past its 90-day half-life on active token exchanges), audience-bound access tokens (1h TTL), and rotating refresh tokens (90-day initial TTL + 90-day sliding idle TTL).
+- **Scoped permissions:** OAuth clients share the existing D1, Vectorize, Workers AI, and sync storage and can call `recall`, `get`, `remember`, `append`, `link`, `connections`, and `list_recent` (with MCP `readOnlyHint`/`destructiveHint` annotations). Destructive deletion (`forget`) is intentionally disabled for OAuth clients.
 - **Strict callback & consent policy:** Only Google's documented HTTPS OAuth redirect hosts (`oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`, `oauth-redirect-test.googleusercontent.com`) on `/r/*` or `/a/*` paths are accepted. Approval requires an independent `OAUTH_OWNER_SECRET` (43–128 base64url chars, distinct from `AUTH_TOKEN`) on the Worker-hosted consent page. No Google password is requested.
 - **Fail-closed activation & rate limiting:** `/mcp/oauth` and `/oauth/*` return `503` unless `OAUTH_KV`, `OAUTH_RATE_LIMITER`, `OAUTH_RESOURCE_URL`, and a valid `OAUTH_OWNER_SECRET` are configured. `/oauth/authorize`, `/oauth/token`, and `/oauth/register` are rate-limited (30 requests / 60 seconds per IP and globally per Cloudflare location; approximate).
 
@@ -72,9 +72,9 @@ npm run test:oauth:browser
 
 ## Operational Notes
 
-- Access tokens expire after 1 hour; refresh grants expire after 30 days and rotate on use.
+- Access tokens expire after 1 hour; refresh grants have a 90-day initial TTL and a 90-day sliding idle TTL (`refreshTokenIdleTTL`). DCR client registrations carry a 180-day TTL (`clientRegistrationTTL = 2 * refreshTokenIdleTTL`), renewed automatically past their 90-day half-life during active token refreshes so registrations never expire before an active 90-day grant. Inactive grants expire after 90 days of disuse, and inactive registrations expire after 180 days.
 - This integration is designed for a single-owner personal Second Brain, not a multi-tenant IdP.
-- Changing `OAUTH_OWNER_SECRET` blocks future approvals with the old secret but does not revoke existing grants. For emergency revocation, disable OAuth configuration or purge/retire the `OAUTH_KV` namespace.
+- Changing `OAUTH_OWNER_SECRET` blocks future approvals with the old secret but does not revoke existing grants. Clients can revoke tokens via RFC 7009 (`POST /oauth/token` with `token=...`); for immediate administrative revocation, list and delete `grant:` / `token:` / `client:` keys in `OAUTH_KV` using `npx wrangler kv key list` / `npx wrangler kv key delete` (or retire/replace the KV namespace).
 
 ## References
 

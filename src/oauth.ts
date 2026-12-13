@@ -11,6 +11,10 @@ export interface OAuthBindings {
 const RESOURCE_PATH = "/mcp/oauth";
 const SCOPE = "mcp";
 const AUTHORIZE = "/oauth/authorize";
+const OAUTH_ACCESS_TOKEN_TTL_SECONDS = 3600;
+const OAUTH_IDLE_TTL_SECONDS = 90 * 86400;
+// Keep DCR registration TTL >= 2 * idle TTL so half-life renewal always precedes grant expiry.
+const OAUTH_CLIENT_REGISTRATION_TTL_SECONDS = 2 * OAUTH_IDLE_TTL_SECONDS;
 const paths = new Set([
   RESOURCE_PATH, AUTHORIZE, "/oauth/token", "/oauth/register",
   "/.well-known/oauth-authorization-server",
@@ -209,8 +213,10 @@ export async function handleOAuth(request: Request, env: Env, ctx: ExecutionCont
     scopesSupported: [SCOPE],
     requiredScopes: [SCOPE],
     resourceMetadata: { resource: resource.href, authorization_servers: [resource.origin] },
-    accessTokenTTL: 3600,
-    refreshTokenTTL: 30 * 86400,
+    accessTokenTTL: OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+    clientRegistrationTTL: OAUTH_CLIENT_REGISTRATION_TTL_SECONDS,
+    refreshTokenTTL: OAUTH_IDLE_TTL_SECONDS,
+    refreshTokenIdleTTL: OAUTH_IDLE_TTL_SECONDS,
     clientRegistrationCallback: ({ clientMetadata }) => {
       const uris = clientMetadata.redirect_uris;
       if (!Array.isArray(uris) || !uris.length || !uris.every(isGoogleRedirect)) {

@@ -1,6 +1,6 @@
-# 🧠 Second Brain v2.1 — Multilingual AI Memory Graph trên Cloudflare Workers
+# 🧠 Second Brain v2.2 — Multilingual AI Memory Graph trên Cloudflare Workers
 
-![Second Brain v2.1](repo_banner.png)
+![Second Brain v2.2](repo_banner.png)
 
 > Fork từ [rahilp/second-brain-cloudflare](https://github.com/rahilp/second-brain-cloudflare) — nâng cấp cho **tiếng Việt & đa ngôn ngữ**, **Memory Graph**, **Local ↔ Cloud Sync** và tích hợp chuẩn **OAuth 2.1 (Gemini Web)** cùng **Antigravity / Codex / Claude**.
 
@@ -8,7 +8,7 @@
 
 ## Có gì mới & Thay đổi so với bản gốc
 
-| Thành phần | Bản gốc (v1.0) | Bản hiện tại (v2.1) |
+| Thành phần | Bản gốc (v1.0) | Bản hiện tại (v2.2) |
 |---|---|---|
 | Embedding Model | `@cf/baai/bge-small-en-v1.5` | **`@cf/qwen/qwen3-embedding-0.6b`** |
 | Vector Dimensions | 384 | **1024** |
@@ -16,22 +16,23 @@
 | Ngôn ngữ | Chỉ English | **100+ ngôn ngữ** (hỗ trợ tốt tiếng Việt) |
 | Memory Graph | ❌ | ✅ Auto-link (`>60%`), `link`, `connections`, multi-hop `recall` |
 | Graceful Degradation | ❌ | ✅ Vectorize lỗi → tự động fallback `LIKE` trên D1 |
-| Advanced Recall | Basic | ✅ Time-decay (`recency_weight`), MMR (`diversity`), `min_score` |
+| Advanced Recall | Basic | ✅ Time-decay (`recency_weight`), MMR (`diversity`), `min_score`, snippet budget + `get(id)` |
+| MCP Tool Hints | ❌ | ✅ `readOnlyHint` / `destructiveHint` / `openWorldHint` |
 | Local ↔ Cloud Replica | ❌ | ✅ Đồng bộ 2 chiều idempotent (`local/local_brain.py`, `/sync/*`) |
-| Gemini Web Auth | ❌ | ✅ **OAuth 2.1 + PKCE S256** tại `/mcp/oauth` (tách biệt `/mcp`) |
-| Phiên bản | 1.0.0 | **2.1.0** |
+| Gemini Web Auth | ❌ | ✅ **OAuth 2.1 + PKCE S256** tại `/mcp/oauth` (90d sliding TTL, tách biệt `/mcp`) |
+| Phiên bản | 1.0.0 | **2.2.0** |
 
 ---
 
-## Kiến trúc hệ thống (v2.1)
+## Kiến trúc hệ thống (v2.2)
 
 ```text
 AI Clients & Local Replica
-├── Gemini Web ───────────────► /mcp/oauth  (OAuth 2.1 + PKCE S256 · 6 tools, không có forget)
+├── Gemini Web ───────────────► /mcp/oauth  (OAuth 2.1 + PKCE S256 · 7 tools, không có forget)
 │                               ├── /.well-known/oauth-authorization-server
 │                               ├── /.well-known/oauth-protected-resource/mcp/oauth
 │                               └── /oauth/{register,authorize,token} (KV + Rate Limit)
-├── Antigravity / Codex / Claude ► /mcp     (Bearer AUTH_TOKEN · đủ 7 MCP tools)
+├── Antigravity / Codex / Claude ► /mcp     (Bearer AUTH_TOKEN · đủ 8 MCP tools)
 ├── Scripts / CI ───────────────► /capture, /list  (Bearer AUTH_TOKEN)
 ├── Local Brain (local_brain.py)► /sync/changes, /sync/upsert (Bearer AUTH_TOKEN)
 └── Monitoring ─────────────────► /health   (Public · D1 + Graph + Vectorize status)
@@ -51,9 +52,9 @@ AI Clients & Local Replica
 ## Tính năng chính
 
 ### 🔐 Gemini Web OAuth 2.1 (`/mcp/oauth`)
-- Tuân thủ MCP OAuth 2.1: Dynamic Client Registration (DCR), PKCE `S256`, audience-bound access token (1 giờ) và refresh token (30 ngày) qua `@cloudflare/workers-oauth-provider`.
-- Chỉ chấp nhận callback URI chính thức của Google (`oauth-redirect*.googleusercontent.com` đường dẫn `/r/*` hoặc `/a/*`), xác thực bằng **Owner Secret** riêng trên trang consent do Worker host (có cookie `__Host-oauth-consent-*`, kiểm tra `Origin` nghiêm ngặt và rate limiting 30 req/60s).
-- **Safe mode theo thiết kế:** Client OAuth dùng được `remember`, `recall`, `append`, `list_recent`, `link`, `connections`; tool xóa `forget` bị vô hiệu hóa trên `/mcp/oauth` và chỉ mở ở `/mcp` Bearer legacy.
+- Tuân thủ MCP OAuth 2.1: Dynamic Client Registration (DCR), PKCE `S256`, audience-bound access token (1 giờ), refresh token (90 ngày sliding idle TTL tự gia hạn mỗi lần refresh) và tự gia hạn DCR registration (180 ngày, tự renew qua mốc nửa hạn 90 ngày khi vẫn hoạt động) qua `@cloudflare/workers-oauth-provider`.
+- Chỉ chấp nhận callback URI chính thức của Google (`oauth-redirect*.googleusercontent.com` đường dẫn `/r/*` hoặc `/a/*`), xác thực bằng **Owner Secret** riêng trên trang consent do Worker host (có cookie `__Host-oauth-consent-*`, kiểm tra `Origin` nghiêm ngặt, giới hạn body form 4 KB và rate limiting 30 req/60s).
+- **Safe mode theo thiết kế:** Client OAuth dùng được `remember`, `recall`, `get`, `append`, `list_recent`, `link`, `connections`; tool xóa `forget` bị vô hiệu hóa trên `/mcp/oauth` và chỉ mở ở `/mcp` Bearer legacy. Các tool đều gắn MCP annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`).
 - Nếu chưa cấu hình đủ `OAUTH_KV`, `OAUTH_RATE_LIMITER`, `OAUTH_OWNER_SECRET` và `OAUTH_RESOURCE_URL`, nhánh `/mcp/oauth` tự fail-closed trả HTTP `503`. Xem hướng dẫn chi tiết tại [docs/GEMINI_OAUTH.md](docs/GEMINI_OAUTH.md).
 
 ### 🔄 Đồng bộ 2 chiều Local ↔ Cloud (`v2.1`)
@@ -166,15 +167,16 @@ Có thể tham khảo thêm mẫu system prompt cho agent tại [CLAUDE_INSTRUCT
 
 ### MCP Tools
 
-| Tool | Tham số chính | OAuth (`/mcp/oauth`) | Legacy (`/mcp`) | Mô tả |
-|---|---|---|---|---|
-| `remember` | `content`, `tags?`, `source?` | ✅ | ✅ | Lưu ghi chú mới, chặn trùng lặp (`>=95%`), cảnh báo (`>=85%`), auto-link (`>=60%`) |
-| `recall` | `query`, `topK?`, `tag?`, `hops?`, `recency_weight?`, `diversity?`, `min_score?` | ✅ | ✅ | Tìm kiếm ngữ nghĩa + duyệt đồ thị + MMR + fallback SQL |
-| `append` | `id`, `addition` | ✅ | ✅ | Nối cập nhật có timestamp vào ghi chú đã có |
-| `list_recent` | `n?`, `tag?` | ✅ | ✅ | Liệt kê ghi chú mới nhất, tùy chọn lọc tag |
-| `link` | `source_id`, `target_id`, `relation?` | ✅ | ✅ | Tạo cạnh đồ thị (`related`, `extends`, `contradicts`, `depends_on`) |
-| `connections` | `id`, `depth?` (`1–3`) | ✅ | ✅ | Xem các ghi chú liên kết quanh một node |
-| `forget` | `id` | ❌ | ✅ | Xóa ghi chú, vector và edges (khóa trên OAuth) |
+| Tool | Tham số chính | OAuth (`/mcp/oauth`) | Legacy (`/mcp`) | Annotations | Mô tả |
+|---|---|---|---|---|---|
+| `remember` | `content`, `tags?`, `source?` | ✅ | ✅ | `readOnlyHint: false`, `destructiveHint: false` | Lưu ghi chú mới, chặn trùng lặp (`>=95%`), cảnh báo (`>=85%`), auto-link (`>=60%`) |
+| `recall` | `query`, `topK?`, `tag?`, `hops?`, `recency_weight?`, `diversity?`, `min_score?` | ✅ | ✅ | `readOnlyHint: true` | Tìm kiếm ngữ nghĩa + duyệt đồ thị + MMR + fallback SQL (snippet `<=1500`, tổng `<=12000` ký tự) |
+| `get` | `id` | ✅ | ✅ | `readOnlyHint: true` | Đọc toàn bộ nội dung gốc không cắt ngắn của 1 ghi chú theo ID |
+| `append` | `id`, `addition` | ✅ | ✅ | `readOnlyHint: false`, `destructiveHint: false` | Nối cập nhật có timestamp vào ghi chú đã có |
+| `list_recent` | `n?`, `tag?` | ✅ | ✅ | `readOnlyHint: true` | Liệt kê ghi chú mới nhất (snippet `<=1500`, tổng `<=12000` ký tự) |
+| `link` | `source_id`, `target_id`, `relation?` | ✅ | ✅ | `readOnlyHint: false` | Tạo cạnh đồ thị (`related`, `extends`, `contradicts`, `depends_on`) |
+| `connections` | `id`, `depth?` (`1–3`) | ✅ | ✅ | `readOnlyHint: true` | Xem các ghi chú liên kết quanh một node |
+| `forget` | `id` | ❌ | ✅ | `readOnlyHint: false`, `destructiveHint: true` | Xóa ghi chú, vector và edges (khóa trên OAuth) |
 
 ### REST & Sync Endpoints
 
@@ -197,7 +199,7 @@ Ví dụ output `/health`:
 
 ```json
 {
-  "version": "2.1.0",
+  "version": "2.2.0",
   "timestamp": "2026-12-13T10:00:00.000Z",
   "database": { "ok": true, "entries_count": 42 },
   "graph": { "ok": true, "edges_count": 15 },
