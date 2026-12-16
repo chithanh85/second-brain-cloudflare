@@ -41,9 +41,14 @@ const MAX_QUERY_CHARS = 2_000;
 const MAX_TAGS = 20;
 const MAX_TAG_CHARS = 64;
 const MAX_SOURCE_CHARS = 64;
+const EMBEDDING_DIMENSIONS = 1024;
+const CHUNK_MAX_CHARS = 3_200;
+const CHUNK_OVERLAP_CHARS = 200;
 const MAX_EMBEDDING_BATCH_SIZE = 32;
 const MAX_VECTORIZE_INSERT_BATCH_SIZE = 500;
+const MAX_VECTORIZE_DELETE_BATCH_SIZE = 500;
 const MAX_VECTORIZE_TOP_K_WITH_METADATA = 50;
+const MAX_COMPACT_BATCH_SIZE = 25;
 const RECENCY_WEIGHT_DEFAULT = 0.3;
 const MAX_HOPS = 3;
 const MAX_CONNECTIONS_DEPTH = 3;
@@ -255,10 +260,99 @@ async function embedTextsInBatches(texts: string[], env: Env): Promise<number[][
   return embeddings;
 }
 
-async function insertVectors(env: Env, vectors: VectorizeVector[]): Promise<void> {
-  for (let i = 0; i < vectors.length; i += MAX_VECTORIZE_INSERT_BATCH_SIZE) {
-    await env.VECTORIZE.insert(vectors.slice(i, i + MAX_VECTORIZE_INSERT_BATCH_SIZE));
+async function computeRevisionTag(content: string, tags: string[], source: string): Promise<string> {
+  const payload = new TextEncoder().encode(`${content}\0${tags.join(",")}\0${source}`);
+  const digest = await crypto.subtle.digest("SHA-256", payload);
+  return Array.from(new Uint8Array(digest).slice(0, 4), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function expectedVectorIdsForEntry(
+  id: string,
+  content: string,
+  tags: string[],
+  source: string,
+  chunkCount: number
+): Promise<string[]> {
+  const rev = await computeRevisionTag(content, tags, source);
+  let idPrefix = id;
+  if (id.length > 44) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+    idPrefix = Array.from(new Uint8Array(digest).slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
   }
+  return chunkCount <= 1
+    ? [`${idPrefix}:r${rev}`]
+    : Array.from({ length: chunkCount }, (_, i) => `${idPrefix}:r${rev}:${i}`);
+}
+
+async function upsertVectors(env: Env, vectors: VectorizeVector[]): Promise<void> {
+  for (let i = 0; i < vectors.length; i += MAX_VECTORIZE_INSERT_BATCH_SIZE) {
+    await env.VECTORIZE.upsert(vectors.slice(i, i + MAX_VECTORIZE_INSERT_BATCH_SIZE));
+  }
+}
+
+async function queuePendingVectorDeletes(env: Env, ids: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === "string" && id.length > 0)));
+  if (!uniqueIds.length) return;
+  const now = Date.now();
+  const stmt = env.DB.prepare(
+    `INSERT OR IGNORE INTO pending_vector_deletes (vector_id, created_at) VALUES (?, ?)`
+  );
+  for (let i = 0; i < uniqueIds.length; i += 100) {
+    const slice = uniqueIds.slice(i, i + 100);
+    await env.DB.batch(slice.map((vid) => stmt.bind(vid, now)));
+  }
+}
+
+async function deleteVectorsWithRetryQueue(env: Env, ids: string[]): Promise<number> {
+  const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === "string" && id.length > 0)));
+  let deleted = 0;
+  for (let i = 0; i < uniqueIds.length; i += MAX_VECTORIZE_DELETE_BATCH_SIZE) {
+    const slice = uniqueIds.slice(i, i + MAX_VECTORIZE_DELETE_BATCH_SIZE);
+    try {
+      await env.VECTORIZE.deleteByIds(slice);
+      deleted += slice.length;
+    } catch (e) {
+      console.error("Vectorize delete failed, queuing for retry:", e);
+      try {
+        await queuePendingVectorDeletes(env, slice);
+      } catch (dbErr) {
+        console.error("Failed to record pending vector deletes:", dbErr);
+      }
+    }
+  }
+  return deleted;
+}
+
+async function drainPendingVectorDeletes(env: Env, limit = 100): Promise<number> {
+  const { results } = await env.DB.prepare(
+    `SELECT vector_id FROM pending_vector_deletes ORDER BY created_at ASC LIMIT ?`
+  ).bind(limit).all() as { results: Record<string, unknown>[] };
+  const pendingIds = results.map((r) => String(r.vector_id)).filter(Boolean);
+  if (!pendingIds.length) return 0;
+
+  let drained = 0;
+  for (let i = 0; i < pendingIds.length; i += MAX_VECTORIZE_DELETE_BATCH_SIZE) {
+    const slice = pendingIds.slice(i, i + MAX_VECTORIZE_DELETE_BATCH_SIZE);
+    try {
+      await env.VECTORIZE.deleteByIds(slice);
+    } catch (e) {
+      console.error("Drain pending vector deletes failed (will retry later):", e);
+      break;
+    }
+    for (let j = 0; j < slice.length; j += 90) {
+      const dbSlice = slice.slice(j, j + 90);
+      const placeholders = dbSlice.map(() => "?").join(", ");
+      await env.DB.prepare(
+        `DELETE FROM pending_vector_deletes WHERE vector_id IN (${placeholders})`
+      ).bind(...dbSlice).run();
+    }
+    drained += slice.length;
+  }
+  return drained;
+}
+
+function legacyCandidateVectorIds(id: string): string[] {
+  return [id, ...Array.from({ length: 20 }, (_, i) => `${id}-chunk-${i}`)];
 }
 
 // ─── Database initialization ──────────────────────────────────────────────────
@@ -286,14 +380,18 @@ async function initializeDatabase(env: Env): Promise<void> {
       env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)`),
       env.DB.prepare(`CREATE TABLE IF NOT EXISTS sync_meta (entry_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT 'cloud', deleted_at INTEGER)`),
       env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_sync_meta_updated_at ON sync_meta(updated_at, entry_id)`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS pending_vector_deletes (vector_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`),
     ]);
 
-    // Existing cloud entries predate replica metadata. Backfill them lazily and
-    // idempotently so sync can export the whole durable history on first run.
-    await env.DB.prepare(
-      `INSERT OR IGNORE INTO sync_meta (entry_id, updated_at, origin, deleted_at)
-       SELECT id, created_at, source, NULL FROM entries`
-    ).run();
+    // Existing cloud entries predate replica metadata. Backfill only when sync_meta is
+    // empty so cold starts avoid scanning the entire entries table repeatedly.
+    const hasSyncMeta = await env.DB.prepare(`SELECT 1 AS ok FROM sync_meta LIMIT 1`).first();
+    if (!hasSyncMeta) {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO sync_meta (entry_id, updated_at, origin, deleted_at)
+         SELECT id, created_at, source, NULL FROM entries`
+      ).run();
+    }
   } catch (e) {
     console.error("Database initialization error:", e);
     throw e;
@@ -343,24 +441,6 @@ function assertSyncTimestamp(value: unknown, field: string): number {
     throw new ValidationError(`${field} must be a positive integer Unix timestamp in milliseconds`);
   }
   return value;
-}
-
-async function deleteEntryPayload(env: Env, id: string): Promise<void> {
-  const row = await env.DB.prepare(
-    `SELECT vector_ids FROM entries WHERE id = ?`
-  ).bind(id).first() as Record<string, unknown> | null;
-  const vectorIds = safeJsonArray(row?.vector_ids);
-
-  await env.DB.batch([
-    env.DB.prepare(`DELETE FROM entries WHERE id = ?`).bind(id),
-    env.DB.prepare(`DELETE FROM edges WHERE source_id = ? OR target_id = ?`).bind(id, id),
-  ]);
-
-  try {
-    if (vectorIds.length) await env.VECTORIZE.deleteByIds(vectorIds);
-  } catch (e) {
-    console.error("Vectorize delete failed during sync/delete (non-fatal):", e);
-  }
 }
 
 function safeJsonArray(value: unknown): string[] {
@@ -455,7 +535,7 @@ interface RecallMatch {
 }
 
 function getDuplicateCheckSample(content: string): string {
-  if (content.length <= 1600) return content;
+  if (content.length <= CHUNK_MAX_CHARS) return content;
 
   const start = content.slice(0, 500);
   const midIndex = Math.floor(content.length / 2);
@@ -528,28 +608,37 @@ async function checkDuplicate(content: string, env: Env): Promise<DuplicateResul
 
 // ─── Chunking ─────────────────────────────────────────────────────────────────
 
-function chunkText(text: string, maxChars = 1600, overlapChars = 200): string[] {
+function chunkText(text: string, maxChars = CHUNK_MAX_CHARS, overlapChars = CHUNK_OVERLAP_CHARS): string[] {
   if (text.length <= maxChars) return [text];
 
+  const safeOverlap = Math.max(0, Math.min(overlapChars, maxChars - 1));
   const chunks: string[] = [];
   let start = 0;
 
   while (start < text.length) {
-    let end = start + maxChars;
+    let end = Math.min(start + maxChars, text.length);
     if (end < text.length) {
       const lastPeriod = text.lastIndexOf(".", end);
       const lastNewline = text.lastIndexOf("\n", end);
       const breakPoint = Math.max(lastPeriod, lastNewline);
       if (breakPoint > start + maxChars / 2) end = breakPoint + 1;
     }
-    chunks.push(text.slice(start, Math.min(end, text.length)).trim());
-    start = end - overlapChars;
+    const piece = text.slice(start, end).trim();
+    if (piece.length > 0) chunks.push(piece);
+    if (end >= text.length) break;
+    start = end - safeOverlap;
   }
 
-  return chunks.filter((c) => c.length > 0);
+  return chunks;
 }
 
 // ─── Store entry (full embed + chunk) ────────────────────────────────────────
+
+interface StoreEntryResult {
+  vectorIds: string[];
+  deletedCount: number;
+  conflicted: boolean;
+}
 
 async function storeEntry(
   env: Env,
@@ -558,13 +647,22 @@ async function storeEntry(
   tags: string[],
   source: string,
   now: number,
-  precomputedEmbedding?: number[]
-): Promise<string[]> {
+  precomputedEmbedding?: number[],
+  previousVectorIds: string[] = [],
+  expectedContent?: string,
+  isUpdate = false
+): Promise<StoreEntryResult> {
   const chunks = chunkText(content);
+  const vectorIds = await expectedVectorIdsForEntry(id, content, tags, source, chunks.length);
 
   const chunkEmbeddings = new Map<number, number[]>();
-  if (chunks.length === 1 && precomputedEmbedding) {
-    chunkEmbeddings.set(0, precomputedEmbedding);
+  const canReusePrecomputed =
+    chunks.length === 1 &&
+    content.length <= CHUNK_MAX_CHARS &&
+    Boolean(precomputedEmbedding);
+
+  if (canReusePrecomputed) {
+    chunkEmbeddings.set(0, precomputedEmbedding!);
   } else {
     const embeddings = await embedTextsInBatches(chunks, env);
     embeddings.forEach((values, i) => chunkEmbeddings.set(i, values));
@@ -576,81 +674,135 @@ async function storeEntry(
     if (!values) throw new Error(`Missing embedding for chunk ${i}`);
 
     const chunk = chunks[i];
+    const metadata: Record<string, VectorizeVectorMetadata> = {
+      content: chunk.slice(0, 512),
+      parentId: id,
+      chunkIndex: i,
+      totalChunks: chunks.length,
+      tags,
+      source,
+      created_at: now,
+    };
+    if (isUpdate) metadata.isUpdate = true;
+
     vectors.push({
-      id: chunks.length === 1 ? id : `${id}-chunk-${i}`,
+      id: vectorIds[i],
       values,
+      metadata,
+    });
+  }
+
+  await upsertVectors(env, vectors);
+
+  if (expectedContent !== undefined) {
+    const res = await env.DB.prepare(
+      `UPDATE entries SET vector_ids = ? WHERE id = ? AND content = ?`
+    ).bind(JSON.stringify(vectorIds), id, expectedContent).run();
+    if ((res.meta?.changes ?? 0) === 0) {
+      const currentRow = await env.DB.prepare(
+        `SELECT vector_ids FROM entries WHERE id = ?`
+      ).bind(id).first() as Record<string, unknown> | null;
+      const currentSet = new Set(safeJsonArray(currentRow?.vector_ids));
+      const uncommittedIds = vectorIds.filter((vid) => !currentSet.has(vid));
+      if (uncommittedIds.length) {
+        await deleteVectorsWithRetryQueue(env, uncommittedIds);
+      }
+      return { vectorIds, deletedCount: 0, conflicted: true };
+    }
+  } else {
+    await env.DB.prepare(
+      `UPDATE entries SET vector_ids = ? WHERE id = ?`
+    ).bind(JSON.stringify(vectorIds), id).run();
+  }
+
+  const newIdSet = new Set(vectorIds);
+  const staleIds = previousVectorIds.filter((vid) => !newIdSet.has(vid));
+  const deletedCount = staleIds.length ? await deleteVectorsWithRetryQueue(env, staleIds) : 0;
+
+  return { vectorIds, deletedCount, conflicted: false };
+}
+
+// ─── Append to existing entry (whole-entry compaction + CAS) ─────────────────
+
+async function appendToEntry(
+  env: Env,
+  id: string,
+  addition: string
+): Promise<"ok" | "not_found"> {
+  const maxAttempts = 2;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const row = await env.DB.prepare(
+      `SELECT id, content, tags, source, created_at, vector_ids FROM entries WHERE id = ?`
+    ).bind(id).first() as Record<string, unknown> | null;
+
+    if (!row) return "not_found";
+
+    const existingContent = String(row.content ?? "");
+    const tags = safeJsonArray(row.tags);
+    const source = String(row.source ?? "api");
+    const entryCreatedAt = typeof row.created_at === "number" ? row.created_at : Number(row.created_at || Date.now());
+    const oldVectorIds = safeJsonArray(row.vector_ids);
+
+    const timestamp = new Date().toLocaleDateString();
+    const separator = `\n\n[Update ${timestamp}]: `;
+    const newContent = existingContent + separator + addition;
+    if (newContent.length > MAX_CONTENT_CHARS) {
+      throw new ValidationError(`Appended content exceeds ${MAX_CONTENT_CHARS} characters`, 413);
+    }
+
+    // Embed and upsert revision-scoped vectors BEFORE mutating D1 so AI or Vectorize
+    // failures never leave D1 content mutated without matching semantic vectors.
+    const chunks = chunkText(newContent);
+    const newVectorIds = await expectedVectorIdsForEntry(id, newContent, tags, source, chunks.length);
+    const embeddings = await embedTextsInBatches(chunks, env);
+    const vectors: VectorizeVector[] = chunks.map((chunk, i) => ({
+      id: newVectorIds[i],
+      values: embeddings[i],
       metadata: {
         content: chunk.slice(0, 512),
         parentId: id,
         chunkIndex: i,
         totalChunks: chunks.length,
+        isUpdate: true,
         tags,
         source,
-        created_at: now,
+        created_at: entryCreatedAt,
       },
-    });
+    }));
+
+    await upsertVectors(env, vectors);
+
+    const updateRes = await env.DB.prepare(
+      `UPDATE entries SET content = ?, vector_ids = ? WHERE id = ? AND content = ?`
+    ).bind(newContent, JSON.stringify(newVectorIds), id, existingContent).run();
+
+    if ((updateRes.meta?.changes ?? 0) === 0) {
+      const currentRow = await env.DB.prepare(
+        `SELECT vector_ids FROM entries WHERE id = ?`
+      ).bind(id).first() as Record<string, unknown> | null;
+      const currentSet = new Set(safeJsonArray(currentRow?.vector_ids));
+      const uncommittedIds = newVectorIds.filter((vid) => !currentSet.has(vid));
+      if (uncommittedIds.length) {
+        await deleteVectorsWithRetryQueue(env, uncommittedIds);
+      }
+      continue;
+    }
+
+    const updatedAt = Date.now();
+    await touchSyncMeta(env, id, updatedAt, source, null);
+
+    const newIdSet = new Set(newVectorIds);
+    const oldIdsToClean = oldVectorIds.length > 0 ? oldVectorIds : legacyCandidateVectorIds(id);
+    const staleIds = oldIdsToClean.filter((vid) => !newIdSet.has(vid));
+    if (staleIds.length) {
+      await deleteVectorsWithRetryQueue(env, staleIds);
+    }
+
+    return "ok";
   }
 
-  await insertVectors(env, vectors);
-  const vectorIds = vectors.map((vector) => vector.id);
-
-  await env.DB.prepare(
-    `UPDATE entries SET vector_ids = ? WHERE id = ?`
-  ).bind(JSON.stringify(vectorIds), id).run();
-
-  return vectorIds;
-}
-
-// ─── Append to existing entry ─────────────────────────────────────────────────
-
-async function appendToEntry(
-  env: Env,
-  id: string,
-  existingContent: string,
-  addition: string,
-  tags: string[],
-  source: string
-): Promise<void> {
-  const timestamp = new Date().toLocaleDateString();
-  const separator = `\n\n[Update ${timestamp}]: `;
-  const newContent = existingContent + separator + addition;
-
-  const updatedAt = Date.now();
-  await env.DB.prepare(
-    `UPDATE entries SET content = ? WHERE id = ?`
-  ).bind(newContent, id).run();
-  await touchSyncMeta(env, id, updatedAt, source, null);
-
-  const chunks = chunkText(addition);
-  const embeddings = await embedTextsInBatches(chunks, env);
-  const updateIdBase = `${id}-update-${Date.now()}`;
-  const createdAt = Date.now();
-
-  const vectors: VectorizeVector[] = chunks.map((chunk, i) => ({
-    id: `${updateIdBase}-${i}`,
-    values: embeddings[i],
-    metadata: {
-      content: chunk.slice(0, 512),
-      parentId: id,
-      chunkIndex: i,
-      totalChunks: chunks.length,
-      isUpdate: true,
-      tags,
-      source,
-      created_at: createdAt,
-    },
-  }));
-
-  await insertVectors(env, vectors);
-
-  const row = await env.DB.prepare(
-    `SELECT vector_ids FROM entries WHERE id = ?`
-  ).bind(id).first() as Record<string, unknown> | null;
-  const vectorIds = [...safeJsonArray(row?.vector_ids), ...vectors.map((vector) => vector.id)];
-
-  await env.DB.prepare(
-    `UPDATE entries SET vector_ids = ? WHERE id = ?`
-  ).bind(JSON.stringify(vectorIds), id).run();
+  throw new Error("Concurrent append conflict — please retry");
 }
 
 // ─── Memory Graph ─────────────────────────────────────────────────────────────
@@ -986,29 +1138,23 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async ({ id, addition }) => {
-      const row = await env.DB.prepare(
-        `SELECT id, content, tags, source FROM entries WHERE id = ?`
-      ).bind(id).first() as Record<string, any> | null;
-
-      if (!row) {
-        return {
-          content: [{ type: "text", text: `No entry found with ID: ${id}` }],
-        };
-      }
-
-      const existingContent = row.content as string;
-      const tags = safeJsonArray(row.tags);
-      const source = row.source as string;
+      let entryId: string;
       let a: string;
 
       try {
+        entryId = assertText(id, "id", MAX_SYNC_ID_CHARS);
         a = assertText(addition, "addition", MAX_ADDITION_CHARS);
       } catch (e) {
         return toolValidationError(e);
       }
 
       try {
-        await appendToEntry(env, id, existingContent, a, tags, source);
+        const outcome = await appendToEntry(env, entryId, a);
+        if (outcome === "not_found") {
+          return {
+            content: [{ type: "text", text: `No entry found with ID: ${entryId}` }],
+          };
+        }
       } catch (e) {
         console.error("Append failed:", e);
         return {
@@ -1019,7 +1165,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       return {
         content: [{
           type: "text",
-          text: `Appended to entry ${id}. The original content is preserved and your update has been added with today's date.`,
+          text: `Appended to entry ${entryId}. The original content is preserved and your update has been added with today's date.`,
         }],
       };
     }
@@ -1426,16 +1572,7 @@ function buildMcpServer(env: Env, allowDelete = true): McpServer {
       }
 
       // Delete vectors from Vectorize
-      try {
-        if (trackedVectorIds.length) {
-          await env.VECTORIZE.deleteByIds(trackedVectorIds);
-        } else {
-          const chunkIds = Array.from({ length: 20 }, (_, i) => `${id}-chunk-${i}`);
-          await env.VECTORIZE.deleteByIds([id, ...chunkIds]);
-        }
-      } catch (e) {
-        console.error("Vectorize delete failed (non-fatal):", e);
-      }
+      await deleteVectorsWithRetryQueue(env, trackedVectorIds.length ? trackedVectorIds : legacyCandidateVectorIds(id));
 
       return { content: [{ type: "text", text: `Deleted entry ${id}, ${trackedVectorIds.length} vector(s), and ${edgesDeleted} edge(s)` }] };
     }
@@ -1469,8 +1606,49 @@ async function applySyncRecord(env: Env, raw: Record<string, unknown>) {
   }
 
   if (deletedAt !== null) {
-    await deleteEntryPayload(env, id);
-    await touchSyncMeta(env, id, updatedAt, origin, deletedAt);
+    const delBatch = await env.DB.batch([
+      env.DB.prepare(`SELECT vector_ids FROM entries WHERE id = ?`).bind(id),
+      env.DB.prepare(
+        `DELETE FROM entries
+         WHERE id = ?
+           AND NOT EXISTS (SELECT 1 FROM sync_meta WHERE entry_id = ? AND updated_at >= ?)`
+      ).bind(id, id, updatedAt),
+      env.DB.prepare(
+        `DELETE FROM edges
+         WHERE (source_id = ? OR target_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM sync_meta WHERE entry_id = ? AND updated_at >= ?)`
+      ).bind(id, id, id, updatedAt),
+      env.DB.prepare(
+        `INSERT INTO sync_meta (entry_id, updated_at, origin, deleted_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(entry_id) DO UPDATE SET
+           updated_at = excluded.updated_at,
+           origin = excluded.origin,
+           deleted_at = excluded.deleted_at
+         WHERE sync_meta.updated_at < excluded.updated_at`
+      ).bind(id, updatedAt, origin, deletedAt),
+    ]);
+
+    const metaCommitted = (delBatch[3]?.meta?.changes ?? 0) > 0;
+    if (!metaCommitted) {
+      const latestMeta = await env.DB.prepare(
+        `SELECT updated_at FROM sync_meta WHERE entry_id = ?`
+      ).bind(id).first() as Record<string, unknown> | null;
+      const latestUpdatedAt = typeof latestMeta?.updated_at === "number"
+        ? latestMeta.updated_at
+        : Number(latestMeta?.updated_at || existingUpdatedAt);
+      return {
+        id,
+        status: latestUpdatedAt > updatedAt ? "stale" : "unchanged",
+        remote_updated_at: latestUpdatedAt,
+      };
+    }
+
+    const commitRow = (delBatch[0]?.results?.[0] as Record<string, unknown> | undefined) ?? null;
+    if (commitRow) {
+      const trackedIds = safeJsonArray(commitRow.vector_ids);
+      await deleteVectorsWithRetryQueue(env, trackedIds.length ? trackedIds : legacyCandidateVectorIds(id));
+    }
     return { id, status: "deleted", remote_updated_at: updatedAt };
   }
 
@@ -1487,36 +1665,125 @@ async function applySyncRecord(env: Env, raw: Record<string, unknown>) {
   ).bind(id).first() as Record<string, unknown> | null;
   const previousVectorIds = safeJsonArray(previous?.vector_ids);
 
-  if (previousVectorIds.length) {
-    try {
-      await env.VECTORIZE.deleteByIds(previousVectorIds);
-    } catch (e) {
-      console.error("Vectorize delete failed before sync upsert (non-fatal):", e);
+  // Embed and upsert revision-scoped vectors BEFORE mutating D1 or sync_meta so
+  // AI/Vectorize failures remain retryable with the exact same updated_at timestamp.
+  const chunks = chunkText(content);
+  const newVectorIds = await expectedVectorIdsForEntry(id, content, tags, source, chunks.length);
+  let dupEmbedding: number[];
+
+  try {
+    const canReuseSample = chunks.length === 1 && content.length <= CHUNK_MAX_CHARS;
+    if (canReuseSample) {
+      dupEmbedding = await embed(content, env);
+      await upsertVectors(env, [{
+        id: newVectorIds[0],
+        values: dupEmbedding,
+        metadata: {
+          content: chunks[0].slice(0, 512),
+          parentId: id,
+          chunkIndex: 0,
+          totalChunks: 1,
+          tags,
+          source,
+          created_at: createdAt,
+        },
+      }]);
+    } else {
+      const [sampleEmbedding, chunkEmbeddings] = await Promise.all([
+        embed(getDuplicateCheckSample(content), env),
+        embedTextsInBatches(chunks, env),
+      ]);
+      dupEmbedding = sampleEmbedding;
+      const vectors: VectorizeVector[] = chunks.map((chunk, i) => ({
+        id: newVectorIds[i],
+        values: chunkEmbeddings[i],
+        metadata: {
+          content: chunk.slice(0, 512),
+          parentId: id,
+          chunkIndex: i,
+          totalChunks: chunks.length,
+          tags,
+          source,
+          created_at: createdAt,
+        },
+      }));
+      await upsertVectors(env, vectors);
     }
+  } catch (e) {
+    console.error("Sync upsert embedding/vectorize failed (retryable):", e);
+    return {
+      id,
+      status: "retry",
+      remote_updated_at: existingUpdatedAt,
+      error: (e as Error).message,
+    };
   }
 
-  await env.DB.batch([
+  const batchResults = await env.DB.batch([
+    env.DB.prepare(`SELECT vector_ids FROM entries WHERE id = ?`).bind(id),
     env.DB.prepare(
       `INSERT INTO entries (id, content, tags, source, created_at, vector_ids)
-       VALUES (?, ?, ?, ?, ?, '[]')
+       SELECT ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM sync_meta WHERE entry_id = ? AND updated_at >= ?)
        ON CONFLICT(id) DO UPDATE SET
          content = excluded.content,
          tags = excluded.tags,
          source = excluded.source,
          created_at = excluded.created_at,
-         vector_ids = '[]'`
-    ).bind(id, content, JSON.stringify(tags), source, createdAt),
-    env.DB.prepare(`DELETE FROM edges WHERE source_id = ? OR target_id = ?`).bind(id, id),
+         vector_ids = excluded.vector_ids`
+    ).bind(id, content, JSON.stringify(tags), source, createdAt, JSON.stringify(newVectorIds), id, updatedAt),
+    env.DB.prepare(
+      `DELETE FROM edges
+       WHERE (source_id = ? OR target_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM sync_meta WHERE entry_id = ? AND updated_at >= ?)`
+    ).bind(id, id, id, updatedAt),
+    env.DB.prepare(
+      `INSERT INTO sync_meta (entry_id, updated_at, origin, deleted_at)
+       VALUES (?, ?, ?, NULL)
+       ON CONFLICT(entry_id) DO UPDATE SET
+         updated_at = excluded.updated_at,
+         origin = excluded.origin,
+         deleted_at = NULL
+       WHERE sync_meta.updated_at < excluded.updated_at`
+    ).bind(id, updatedAt, origin),
   ]);
 
-  await touchSyncMeta(env, id, updatedAt, origin, null);
+  const metaCommitted = (batchResults[3]?.meta?.changes ?? 0) > 0;
+  if (!metaCommitted) {
+    const [latestMeta, latestEntry] = await Promise.all([
+      env.DB.prepare(`SELECT updated_at FROM sync_meta WHERE entry_id = ?`).bind(id).first() as Promise<Record<string, unknown> | null>,
+      env.DB.prepare(`SELECT vector_ids FROM entries WHERE id = ?`).bind(id).first() as Promise<Record<string, unknown> | null>,
+    ]);
+    const latestUpdatedAt = typeof latestMeta?.updated_at === "number"
+      ? latestMeta.updated_at
+      : Number(latestMeta?.updated_at || existingUpdatedAt);
+    const currentSet = new Set(safeJsonArray(latestEntry?.vector_ids));
+    const uncommitted = newVectorIds.filter((vid) => !currentSet.has(vid));
+    if (uncommitted.length) {
+      await deleteVectorsWithRetryQueue(env, uncommitted);
+    }
+    return {
+      id,
+      status: latestUpdatedAt > updatedAt ? "stale" : "unchanged",
+      remote_updated_at: latestUpdatedAt,
+    };
+  }
+
+  const commitTimeRow = (batchResults[0]?.results?.[0] as Record<string, unknown> | undefined) ?? null;
+  const commitTimePreviousIds = safeJsonArray(commitTimeRow?.vector_ids);
+  const newIdSet = new Set(newVectorIds);
+  const oldIdsToClean = commitTimeRow
+    ? (commitTimePreviousIds.length > 0 ? commitTimePreviousIds : legacyCandidateVectorIds(id))
+    : [];
+  const stalePreviousIds = oldIdsToClean.filter((vid) => !newIdSet.has(vid));
+  if (stalePreviousIds.length) {
+    await deleteVectorsWithRetryQueue(env, stalePreviousIds);
+  }
 
   try {
-    const embedding = await embed(getDuplicateCheckSample(content), env);
-    await storeEntry(env, id, content, tags, source, createdAt, embedding);
-    await autoLinkEntry(env, id, embedding, updatedAt);
+    await autoLinkEntry(env, id, dupEmbedding, updatedAt);
   } catch (e) {
-    console.error("Sync upsert embedding/link failed (non-fatal):", e);
+    console.error("Sync upsert auto-link failed (non-fatal):", e);
   }
 
   return { id, status: previous ? "updated" : "inserted", remote_updated_at: updatedAt };
@@ -1613,7 +1880,7 @@ export default {
 
       // Check Vectorize index
       try {
-        const testVec = new Array(1024).fill(0);
+        const testVec = new Array(EMBEDDING_DIMENSIONS).fill(0);
         testVec[0] = 1;
         await env.VECTORIZE.query(testVec, { topK: 1 });
         health.vectorize = { ok: true };
@@ -1764,6 +2031,158 @@ export default {
       }
 
       return json({ ok: true, outcomes });
+    }
+
+    // POST /admin/compact — cursor-based Tier 1 compaction & tombstone cleanup (never modifies sync_meta)
+    if (url.pathname === "/admin/compact" && request.method === "POST") {
+      if (!isAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      const largeBodyResponse = rejectLargeBody(request);
+      if (largeBodyResponse) return largeBodyResponse;
+      await ensureDatabase(env);
+
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonObject(request);
+      } catch (e) {
+        if (e instanceof ValidationError) return json({ error: e.message }, e.status);
+        throw e;
+      }
+
+      if (body.after_id !== undefined && typeof body.after_id !== "string") {
+        return json({ error: "after_id must be a string" }, 400);
+      }
+      const afterId = typeof body.after_id === "string" ? body.after_id.slice(0, MAX_SYNC_ID_CHARS) : "";
+
+      const limit = body.limit === undefined ? 10 : Number(body.limit);
+      if (typeof (body.limit ?? 10) !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_COMPACT_BATCH_SIZE) {
+        return json({ error: `limit must be an integer between 1 and ${MAX_COMPACT_BATCH_SIZE}` }, 400);
+      }
+
+      if (body.dry_run !== undefined && typeof body.dry_run !== "boolean") {
+        return json({ error: "dry_run must be a boolean" }, 400);
+      }
+      if (body.only_needed !== undefined && typeof body.only_needed !== "boolean") {
+        return json({ error: "only_needed must be a boolean" }, 400);
+      }
+      if (body.clean_tombstones !== undefined && typeof body.clean_tombstones !== "boolean") {
+        return json({ error: "clean_tombstones must be a boolean" }, 400);
+      }
+
+      const dryRun = body.dry_run === true;
+      const onlyNeeded = body.only_needed !== false;
+      const cleanTombstones = body.clean_tombstones === true;
+      const pendingDeletesDrained = dryRun ? 0 : await drainPendingVectorDeletes(env, 100);
+
+      if (cleanTombstones) {
+        const { results: tombRows } = await env.DB.prepare(
+          `SELECT m.entry_id
+           FROM sync_meta m
+           LEFT JOIN entries e ON e.id = m.entry_id
+           WHERE m.deleted_at IS NOT NULL AND e.id IS NULL AND m.entry_id > ?
+           ORDER BY m.entry_id ASC
+           LIMIT ?`
+        ).bind(afterId, limit).all() as { results: Record<string, unknown>[] };
+
+        const tombIds = tombRows.map((r) => String(r.entry_id));
+        const candidateIds = tombIds.flatMap((tid) => legacyCandidateVectorIds(tid));
+        let deletedCount = 0;
+        if (!dryRun && candidateIds.length > 0) {
+          deletedCount = await deleteVectorsWithRetryQueue(env, candidateIds);
+        }
+
+        const nextAfterId = tombIds.at(-1) ?? afterId;
+        return json({
+          ok: true,
+          mode: "clean_tombstones",
+          dry_run: dryRun,
+          tombstones_checked: tombIds.length,
+          candidate_ids_deleted: deletedCount,
+          pending_deletes_drained: pendingDeletesDrained,
+          next_after_id: nextAfterId,
+          has_more: tombIds.length === limit,
+        });
+      }
+
+      const { results: rows } = await env.DB.prepare(
+        `SELECT id, content, tags, source, created_at, vector_ids
+         FROM entries
+         WHERE id > ?
+         ORDER BY id ASC
+         LIMIT ?`
+      ).bind(afterId, limit).all() as { results: Record<string, unknown>[] };
+
+      let compacted = 0;
+      let skipped = 0;
+      let skippedConcurrent = 0;
+      let vectorsBefore = 0;
+      let vectorsAfter = 0;
+      let deletedVectors = 0;
+      const errors: { id: string; error: string }[] = [];
+
+      for (const row of rows) {
+        const id = String(row.id);
+        const content = String(row.content ?? "");
+        const tags = safeJsonArray(row.tags);
+        const source = String(row.source ?? "api");
+        const createdAt = typeof row.created_at === "number" ? row.created_at : Number(row.created_at || Date.now());
+        const oldIds = safeJsonArray(row.vector_ids);
+
+        const chunks = chunkText(content);
+        const expectedIds = await expectedVectorIdsForEntry(id, content, tags, source, chunks.length);
+        const isRevMatch =
+          oldIds.length > 0 &&
+          oldIds.length === expectedIds.length &&
+          oldIds.every((v, idx) => v === expectedIds[idx]);
+        const isLegacyCleanSingle =
+          chunks.length === 1 &&
+          oldIds.length === 1 &&
+          oldIds[0] === id;
+        const alreadyCompacted = isRevMatch || isLegacyCleanSingle;
+
+        if (onlyNeeded && alreadyCompacted) {
+          skipped++;
+          continue;
+        }
+
+        vectorsBefore += oldIds.length;
+        vectorsAfter += expectedIds.length;
+
+        if (dryRun) {
+          compacted++;
+          continue;
+        }
+
+        try {
+          const oldIdsToClean = oldIds.length > 0 ? oldIds : legacyCandidateVectorIds(id);
+          const result = await storeEntry(env, id, content, tags, source, createdAt, undefined, oldIdsToClean, content);
+          if (result.conflicted) {
+            skippedConcurrent++;
+          } else {
+            compacted++;
+            deletedVectors += result.deletedCount;
+          }
+        } catch (e) {
+          errors.push({ id, error: (e as Error).message });
+        }
+      }
+
+      const nextAfterId = rows.length ? String(rows[rows.length - 1].id) : afterId;
+      return json({
+        ok: errors.length === 0,
+        mode: "compact",
+        dry_run: dryRun,
+        processed: rows.length,
+        compacted,
+        skipped,
+        skipped_concurrent: skippedConcurrent,
+        vectors_before: vectorsBefore,
+        vectors_after: vectorsAfter,
+        deleted_vectors: deletedVectors,
+        pending_deletes_drained: pendingDeletesDrained,
+        next_after_id: nextAfterId,
+        has_more: rows.length === limit,
+        errors,
+      });
     }
 
     // /mcp

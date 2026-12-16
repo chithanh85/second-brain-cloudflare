@@ -12,6 +12,7 @@
     "vectors:create": "wrangler vectorize create second-brain-vectors --dimensions=1024 --metric=cosine",
     "check": "tsc --noEmit",
     "test:oauth": "wrangler deploy --dry-run --outdir .wrangler/oauth-build && node --test tests/oauth.test.mjs",
+    "test:compaction": "wrangler deploy --dry-run --outdir .wrangler/oauth-build && node --test tests/tier1_compaction.test.mjs",
     "test:oauth:browser": "wrangler deploy --dry-run --outdir .wrangler/oauth-build && python tests/oauth_browser.test.py",
     "test:local": "python -m unittest local.test_local_brain -v"
   },
