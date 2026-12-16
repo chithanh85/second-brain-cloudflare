@@ -26,6 +26,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -40,14 +41,55 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 if (sys.stdout.encoding or "").lower() != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
 
 VALID_SCOPES = ("auto", "repo", "global")
 DEFAULT_REMOTE_URL = ""
 SYNC_STATE_FILE = "sync-state.json"
+SYNC_LOCK_FILE = "sync.lock"
 SYNC_BATCH_SIZE = 3
+# Bounded repair window for legacy local timestamps mistakenly stored as UTC.
+SYNC_FUTURE_CURSOR_REPLAY_MS = 24 * 60 * 60 * 1000
 MEMORY_ID_RE = re.compile(r"^\*\*Memory ID:\*\*[ \t]*(\S+)[ \t]*(?:\r?\n)?", re.MULTILINE)
+
+
+class SyncLockError(RuntimeError):
+    """Raised when another sync process holds the store lock."""
+
+
+@contextlib.contextmanager
+def _sync_lock(store):
+    root = store["root"]
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / SYNC_LOCK_FILE
+    fh = open(lock_path, "a+b")
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fh.close()
+        raise SyncLockError(f"Second Brain sync already in progress: {lock_path}") from exc
+
+    try:
+        yield lock_path
+    finally:
+        try:
+            fh.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
 
 
 def slugify(text):
@@ -196,7 +238,8 @@ def remember(
     brain_dir = store["brain_dir"]
     brain_dir.mkdir(parents=True, exist_ok=True)
 
-    now = datetime.now()
+    # Keep local calendar naming, but serialize an explicit UTC offset.
+    now = datetime.now().astimezone()
     filepath = _unique_memory_path(brain_dir, topic, now)
     tags = tags or []
     related = related_files or []
@@ -478,9 +521,12 @@ def _save_sync_state(store, state):
     root = store["root"]
     root.mkdir(parents=True, exist_ok=True)
     state_path = root / SYNC_STATE_FILE
-    temp_path = state_path.with_suffix(".tmp")
-    temp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp_path.replace(state_path)
+    temp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp_path, state_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _remote_request(method, path, token, base_url=None, payload=None, query=None, timeout=30):
@@ -575,6 +621,13 @@ def _write_remote_record(store, record, existing_path=None):
     return path
 
 
+def _trash_local_memory(store, local):
+    trash = store["root"] / "sync-trash"
+    trash.mkdir(parents=True, exist_ok=True)
+    destination = trash / f"{int(time.time())}-{local['path'].name}"
+    shutil.move(str(local["path"]), destination)
+
+
 def _scan_global_records(store):
     records = {}
     if not store["brain_dir"].exists():
@@ -597,14 +650,9 @@ def sync_global(
     limit=100,
 ):
     store = _store("global", global_root=global_root)
-    store["brain_dir"].mkdir(parents=True, exist_ok=True)
     token = token or os.environ.get("SECOND_BRAIN_TOKEN", "").strip()
     if not token:
         raise ValueError("SECOND_BRAIN_TOKEN is required for cloud sync")
-
-    state = _load_sync_state(store)
-    state_records = state.setdefault("records", {})
-    local_records = _scan_global_records(store)
 
     summary = {
         "pulled": 0,
@@ -614,182 +662,214 @@ def sync_global(
         "stale_pushes": 0,
     }
 
-    if pull:
-        after_ms = int(state.get("after_ms") or 0)
-        after_id = str(state.get("after_id") or "")
-        while True:
-            response = _remote_request(
-                "GET",
-                "/sync/changes",
-                token,
-                base_url=remote_url,
-                query={
-                    "after_ms": after_ms,
-                    "after_id": after_id,
-                    "limit": max(1, min(int(limit), 500)),
-                },
-            )
-            records = response.get("records") or []
-            if not isinstance(records, list):
-                raise RuntimeError("remote sync response records must be an array")
+    with _sync_lock(store):
+        store["brain_dir"].mkdir(parents=True, exist_ok=True)
+        state = _load_sync_state(store)
+        state_records = state.setdefault("records", {})
+        local_records = _scan_global_records(store)
 
-            for remote in records:
-                if not isinstance(remote, dict) or not remote.get("id"):
-                    continue
-                memory_id = str(remote["id"])
-                remote_updated = int(remote.get("updated_at") or 0)
-                previous = state_records.get(memory_id) or {}
-                local = local_records.get(memory_id)
-                local_hash = local.get("hash") if local else None
-                previous_hash = previous.get("hash")
+        if pull:
+            # The remote feed uses client-supplied wall-clock timestamps. A legacy
+            # timezone error can put a future timestamp in the feed and strand its
+            # cursor ahead of genuine cloud writes. Separate page traversal from
+            # the persisted cursor so future rows never poison the next pull.
+            pull_started_ms = int(time.time() * 1000)
+            migrating_legacy_cursor = not bool(state.get("timezone_cursor_migrated"))
+            after_ms = int(state.get("after_ms") or 0)
+            after_id = str(state.get("after_id") or "")
+            if after_ms > pull_started_ms or (migrating_legacy_cursor and after_ms > 0):
+                state_path = store["root"] / SYNC_STATE_FILE
+                if state_path.exists():
+                    backup = state_path.with_name(f"{state_path.name}.future-cursor-{uuid.uuid4().hex}.bak")
+                    shutil.copy2(state_path, backup)
+                anchor_ms = min(after_ms, pull_started_ms)
+                after_ms = max(0, anchor_ms - SYNC_FUTURE_CURSOR_REPLAY_MS)
+                after_id = ""
+                if int(state.get("after_ms") or 0) > pull_started_ms:
+                    print("Warning: future sync cursor detected; replaying last 24 hours with existing per-record conflict checks.", file=sys.stderr)
+            while True:
+                response = _remote_request(
+                    "GET",
+                    "/sync/changes",
+                    token,
+                    base_url=remote_url,
+                    query={
+                        "after_ms": after_ms,
+                        "after_id": after_id,
+                        "limit": max(1, min(int(limit), 500)),
+                    },
+                )
+                records = response.get("records") or []
+                if not isinstance(records, list):
+                    raise RuntimeError("remote sync response records must be an array")
 
-                # Crash-safe bootstrap: if a prior pull wrote the file but the process
-                # exited before persisting sync-state, adopt the matching remote record
-                # instead of treating it as a local conflict and pushing it back.
-                if local is not None and previous_hash is None and remote.get("deleted_at") is None:
-                    if local_hash == _remote_record_hash(remote):
+                for remote in records:
+                    if not isinstance(remote, dict) or not remote.get("id"):
+                        continue
+                    memory_id = str(remote["id"])
+                    remote_updated = int(remote.get("updated_at") or 0)
+                    previous = state_records.get(memory_id) or {}
+                    previous_remote_updated = int(previous.get("remote_updated_at") or 0)
+                    local = local_records.get(memory_id)
+                    local_hash = local.get("hash") if local else None
+                    previous_hash = previous.get("hash")
+
+                    # Crash-safe bootstrap: if a prior pull wrote the file but the process
+                    # exited before persisting sync-state, adopt the matching remote record
+                    # instead of treating it as a local conflict and pushing it back.
+                    if local is not None and previous_hash is None and remote.get("deleted_at") is None:
+                        if local_hash == _remote_record_hash(remote):
+                            state_records[memory_id] = {
+                                "path": str(local["path"]),
+                                "hash": local_hash,
+                                "remote_updated_at": remote_updated,
+                                "deleted": False,
+                            }
+                            continue
+
+                    local_changed = local is not None and (previous_hash is None or local_hash != previous_hash)
+                    remote_changed = remote_updated > previous_remote_updated
+
+                    if remote.get("deleted_at") is not None:
+                        tombstone_is_new = remote_changed or (not previous.get("deleted"))
+                        if local is not None and not local_changed:
+                            _trash_local_memory(store, local)
+                            local_records.pop(memory_id, None)
+                            summary["deleted_local"] += 1
+                        elif local is not None and tombstone_is_new and local_changed:
+                            summary["conflicts_local_wins"] += 1
                         state_records[memory_id] = {
-                            "path": str(local["path"]),
-                            "hash": local_hash,
-                            "remote_updated_at": remote_updated,
-                            "deleted": False,
+                            **previous,
+                            "remote_updated_at": max(remote_updated, previous_remote_updated),
+                            "deleted": True,
                         }
                         continue
 
-                local_changed = local is not None and (previous_hash is None or local_hash != previous_hash)
-                remote_changed = remote_updated > int(previous.get("remote_updated_at") or 0)
-
-                if remote.get("deleted_at") is not None:
-                    if local is not None and remote_changed and not local_changed:
-                        trash = store["root"] / "sync-trash"
-                        trash.mkdir(parents=True, exist_ok=True)
-                        destination = trash / f"{int(time.time())}-{local['path'].name}"
-                        shutil.move(str(local["path"]), destination)
-                        local_records.pop(memory_id, None)
-                        summary["deleted_local"] += 1
-                    elif local is not None and remote_changed and local_changed:
+                    if local is None:
+                        path = _write_remote_record(store, remote)
+                        pulled = _memory_record_from_file(path)
+                        local_records[memory_id] = pulled
+                        state_records[memory_id] = {
+                            "path": str(path),
+                            "hash": pulled["hash"],
+                            "remote_updated_at": remote_updated,
+                            "deleted": False,
+                        }
+                        summary["pulled"] += 1
+                    elif remote_changed and not local_changed:
+                        path = _write_remote_record(store, remote, existing_path=local["path"])
+                        pulled = _memory_record_from_file(path)
+                        local_records[memory_id] = pulled
+                        state_records[memory_id] = {
+                            "path": str(path),
+                            "hash": pulled["hash"],
+                            "remote_updated_at": remote_updated,
+                            "deleted": False,
+                        }
+                        summary["pulled"] += 1
+                    elif remote_changed and local_changed:
+                        state_records[memory_id] = {
+                            **previous,
+                            "remote_updated_at": remote_updated,
+                            "deleted": False,
+                        }
                         summary["conflicts_local_wins"] += 1
-                    state_records[memory_id] = {
-                        **previous,
-                        "remote_updated_at": remote_updated,
-                        "deleted": True,
-                    }
+
+                after_ms = int(response.get("next_after_ms") or after_ms)
+                after_id = str(response.get("next_after_id") or after_id)
+                if after_ms > pull_started_ms:
+                    # Revisit future rows on later pulls; per-record metadata
+                    # makes their replay idempotent. Never advance past real time.
+                    state["after_ms"] = pull_started_ms
+                    state["after_id"] = ""
+                else:
+                    state["after_ms"] = after_ms
+                    state["after_id"] = after_id
+                if not response.get("has_more"):
+                    state["timezone_cursor_migrated"] = True
+                    _save_sync_state(store, state)
+                    break
+                _save_sync_state(store, state)
+
+        # Persist pull progress before any networked push so an interrupted sync is
+        # resumable without duplicating the cloud history locally.
+        _save_sync_state(store, state)
+
+        if push:
+            local_records = _scan_global_records(store)
+            pending = []
+            now_ms = int(time.time() * 1000)
+            for memory_id, local in local_records.items():
+                previous = state_records.get(memory_id) or {}
+                if local["hash"] == previous.get("hash"):
+                    if previous.get("deleted"):
+                        _trash_local_memory(store, local)
+                        summary["deleted_local"] += 1
                     continue
+                remote_updated = int(previous.get("remote_updated_at") or 0)
+                updated_at = max(int(local["updated_at"]), remote_updated + 1, now_ms if remote_updated else 0)
+                pending.append({
+                    "id": memory_id,
+                    "content": local["content"],
+                    "tags": local["tags"],
+                    "source": local["source"],
+                    "origin": "local",
+                    "created_at": int(local["created_at"]),
+                    "updated_at": updated_at,
+                    "_local_hash": local["hash"],
+                    "_path": str(local["path"]),
+                })
 
-                if local is None:
-                    path = _write_remote_record(store, remote)
-                    pulled = _memory_record_from_file(path)
-                    local_records[memory_id] = pulled
-                    state_records[memory_id] = {
-                        "path": str(path),
-                        "hash": pulled["hash"],
-                        "remote_updated_at": remote_updated,
-                        "deleted": False,
-                    }
-                    summary["pulled"] += 1
-                elif remote_changed and not local_changed:
-                    path = _write_remote_record(store, remote, existing_path=local["path"])
-                    pulled = _memory_record_from_file(path)
-                    local_records[memory_id] = pulled
-                    state_records[memory_id] = {
-                        "path": str(path),
-                        "hash": pulled["hash"],
-                        "remote_updated_at": remote_updated,
-                        "deleted": False,
-                    }
-                    summary["pulled"] += 1
-                elif remote_changed and local_changed:
-                    state_records[memory_id] = {
-                        **previous,
-                        "remote_updated_at": remote_updated,
-                        "deleted": False,
-                    }
-                    summary["conflicts_local_wins"] += 1
-
-            after_ms = int(response.get("next_after_ms") or after_ms)
-            after_id = str(response.get("next_after_id") or after_id)
-            state["after_ms"] = after_ms
-            state["after_id"] = after_id
-            _save_sync_state(store, state)
-            if not response.get("has_more"):
-                break
-
-    # Persist pull progress before any networked push so an interrupted sync is
-    # resumable without duplicating the cloud history locally.
-    _save_sync_state(store, state)
-
-    if push:
-        local_records = _scan_global_records(store)
-        pending = []
-        now_ms = int(time.time() * 1000)
-        for memory_id, local in local_records.items():
-            previous = state_records.get(memory_id) or {}
-            if local["hash"] == previous.get("hash") and not previous.get("deleted"):
-                continue
-            remote_updated = int(previous.get("remote_updated_at") or 0)
-            updated_at = max(int(local["updated_at"]), remote_updated + 1, now_ms if remote_updated else 0)
-            pending.append({
-                "id": memory_id,
-                "content": local["content"],
-                "tags": local["tags"],
-                "source": local["source"],
-                "origin": "local",
-                "created_at": int(local["created_at"]),
-                "updated_at": updated_at,
-                "_local_hash": local["hash"],
-                "_path": str(local["path"]),
-            })
-
-        for start in range(0, len(pending), SYNC_BATCH_SIZE):
-            batch = pending[start:start + SYNC_BATCH_SIZE]
-            wire_records = [
-                {key: value for key, value in item.items() if not key.startswith("_")}
-                for item in batch
-            ]
-            response = _remote_request(
-                "POST",
-                "/sync/upsert",
-                token,
-                base_url=remote_url,
-                payload={"records": wire_records},
-                timeout=60,
-            )
-            outcomes = response.get("outcomes") or []
-            by_id = {
-                str(outcome.get("id")): outcome
-                for outcome in outcomes
-                if isinstance(outcome, dict) and outcome.get("id")
-            }
-            for item in batch:
-                outcome = by_id.get(item["id"], {})
-                status = outcome.get("status")
-                if status == "stale":
-                    state_records.setdefault(item["id"], {})["remote_updated_at"] = int(
-                        outcome.get("remote_updated_at") or 0
-                    )
-                    summary["stale_pushes"] += 1
-                    continue
-                if status not in {"inserted", "updated", "unchanged"}:
-                    raise RuntimeError(f"unexpected sync outcome for {item['id']}: {outcome}")
-                remote_updated_at = int(outcome.get("remote_updated_at") or item["updated_at"])
-                state_records[item["id"]] = {
-                    "path": item["_path"],
-                    "hash": item["_local_hash"],
-                    "remote_updated_at": remote_updated_at,
-                    "deleted": False,
+            for start in range(0, len(pending), SYNC_BATCH_SIZE):
+                batch = pending[start:start + SYNC_BATCH_SIZE]
+                wire_records = [
+                    {key: value for key, value in item.items() if not key.startswith("_")}
+                    for item in batch
+                ]
+                response = _remote_request(
+                    "POST",
+                    "/sync/upsert",
+                    token,
+                    base_url=remote_url,
+                    payload={"records": wire_records},
+                    timeout=60,
+                )
+                outcomes = response.get("outcomes") or []
+                by_id = {
+                    str(outcome.get("id")): outcome
+                    for outcome in outcomes
+                    if isinstance(outcome, dict) and outcome.get("id")
                 }
-                summary["pushed"] += 1
+                for item in batch:
+                    outcome = by_id.get(item["id"], {})
+                    status = outcome.get("status")
+                    if status == "stale":
+                        state_records.setdefault(item["id"], {})["remote_updated_at"] = int(
+                            outcome.get("remote_updated_at") or 0
+                        )
+                        summary["stale_pushes"] += 1
+                        continue
+                    if status not in {"inserted", "updated", "unchanged"}:
+                        raise RuntimeError(f"unexpected sync outcome for {item['id']}: {outcome}")
+                    remote_updated_at = int(outcome.get("remote_updated_at") or item["updated_at"])
+                    state_records[item["id"]] = {
+                        "path": item["_path"],
+                        "hash": item["_local_hash"],
+                        "remote_updated_at": remote_updated_at,
+                        "deleted": False,
+                    }
+                    summary["pushed"] += 1
 
-    _save_sync_state(store, state)
-    print(
-        "Sync complete: "
-        f"pulled={summary['pulled']} "
-        f"pushed={summary['pushed']} "
-        f"deleted_local={summary['deleted_local']} "
-        f"conflicts_local_wins={summary['conflicts_local_wins']} "
-        f"stale_pushes={summary['stale_pushes']}"
-    )
-    return summary
+        _save_sync_state(store, state)
+        print(
+            "Sync complete: "
+            f"pulled={summary['pulled']} "
+            f"pushed={summary['pushed']} "
+            f"deleted_local={summary['deleted_local']} "
+            f"conflicts_local_wins={summary['conflicts_local_wins']} "
+            f"stale_pushes={summary['stale_pushes']}"
+        )
+        return summary
 
 
 def _add_scope_args(parser):
@@ -829,6 +909,9 @@ def main():
     p_sync.add_argument("--limit", type=int, default=100, help="Remote page size (1-500)")
     p_sync.add_argument("--global-root", default=None)
 
+    p_global_root = subparsers.add_parser("global-root", help="Print resolved global brain root")
+    p_global_root.add_argument("--global-root", default=None)
+
     args = parser.parse_args()
 
     try:
@@ -859,8 +942,13 @@ def main():
                 remote_url=args.remote_url,
                 limit=args.limit,
             )
+        elif args.command == "global-root":
+            print(_store("global", global_root=args.global_root)["root"])
         else:
             parser.print_help()
+    except SyncLockError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(3)
     except ValueError as error:
         print(f"Error: {error}", file=sys.stderr)
         raise SystemExit(2)

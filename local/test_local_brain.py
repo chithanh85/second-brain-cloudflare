@@ -1,11 +1,14 @@
+import ctypes
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 MODULE_PATH = Path(__file__).with_name("local_brain.py")
 SPEC = importlib.util.spec_from_file_location("local_brain", MODULE_PATH)
@@ -162,6 +165,250 @@ class LocalBrainSyncTests(unittest.TestCase):
             self.assertEqual(summary["pulled"], 1)
             self.assertIn("updated", pulled_files[0].read_text(encoding="utf-8"))
 
+    def test_new_memory_date_is_timezone_aware(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            p = brain.remember("Clock test", "Explicit offset", scope="global", global_root=root)
+            date_line = next(line for line in p.read_text(encoding="utf-8").splitlines()
+                             if line.startswith("**Date:** "))
+            parsed = brain.datetime.fromisoformat(date_line[len("**Date:** "):])
+            self.assertIsNotNone(parsed.utcoffset())
+            record = brain._memory_record_from_file(p)
+            self.assertLessEqual(abs(record["created_at"] - int(brain.time.time()*1000)), 5000)
+
+    def test_future_cursor_recovery_and_followup_cloud_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            store = brain._store("global", global_root=root)
+            now = int(brain.time.time()*1000)
+            future = now + 7*60*60*1000
+            brain._save_sync_state(store, {"version":1,"after_ms":future,"after_id":"future","records":{}})
+            def record(id, stamp):
+                return {"id":id,"content":"Memory "+id,"tags":["test"],"source":"cloud",
+                        "origin":"cloud","created_at":stamp,"updated_at":stamp,"deleted_at":None}
+            ReplicaHandler.records["missed"] = record("missed", now-60_000)
+            ReplicaHandler.records["future"] = record("future", future)
+            summary = brain.sync_global(pull=True,push=False,global_root=root,
+                remote_url=self.remote_url,token="test-token",limit=1)
+            self.assertEqual(summary["pulled"],2)
+            self.assertTrue(list(root.glob("sync-state.json.future-cursor-*.bak")))
+            state = brain._load_sync_state(store)
+            self.assertLess(state["after_ms"], future)
+            ReplicaHandler.records["next"] = record("next", state["after_ms"]+1)
+            summary = brain.sync_global(pull=True,push=False,global_root=root,
+                remote_url=self.remote_url,token="test-token",limit=1)
+            self.assertEqual(summary["pulled"],1)
+            self.assertEqual(set(brain._scan_global_records(store)),{"missed","future","next"})
+            self.assertEqual(summary["deleted_local"],0)
+            self.assertLess(brain._load_sync_state(store)["after_ms"],future)
+
+    def test_legacy_cursor_recovers_missed_records_after_clock_catches_up(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            store = brain._store("global", global_root=root)
+            now = int(brain.time.time() * 1000)
+            legacy_cursor = now - 60_000
+            missed_ts = legacy_cursor - 3_600_000
+            brain._save_sync_state(
+                store,
+                {"version": 1, "after_ms": legacy_cursor, "after_id": "legacy-future", "records": {}},
+            )
+            ReplicaHandler.records["missed-before-catchup"] = {
+                "id": "missed-before-catchup",
+                "content": "Missed cloud write while legacy cursor was ahead",
+                "tags": ["migration"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": missed_ts,
+                "updated_at": missed_ts,
+                "deleted_at": None,
+            }
+
+            orig_remote_request = brain._remote_request
+            calls = {"n": 0}
+
+            def fail_second_page(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated mid-migration failure")
+                return orig_remote_request(*args, **kwargs)
+
+            ReplicaHandler.records["missed-page2"] = {
+                "id": "missed-page2",
+                "content": "Second missed write during failed migration",
+                "tags": ["migration"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": missed_ts + 1000,
+                "updated_at": missed_ts + 1000,
+                "deleted_at": None,
+            }
+            with mock.patch.object(brain, "_remote_request", side_effect=fail_second_page):
+                with self.assertRaises(RuntimeError):
+                    brain.sync_global(
+                        pull=True,
+                        push=False,
+                        global_root=root,
+                        remote_url=self.remote_url,
+                        token="test-token",
+                        limit=1,
+                    )
+
+            mid_state = brain._load_sync_state(store)
+            self.assertFalse(mid_state.get("timezone_cursor_migrated", False))
+
+            summary = brain.sync_global(
+                pull=True,
+                push=False,
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+                limit=1,
+            )
+            self.assertEqual(summary["pulled"], 1)
+            self.assertEqual(
+                set(brain._scan_global_records(store)),
+                {"missed-before-catchup", "missed-page2"},
+            )
+            migrated_state = brain._load_sync_state(store)
+            self.assertTrue(migrated_state.get("timezone_cursor_migrated"))
+
+            for bak in root.glob("sync-state.json.future-cursor-*.bak"):
+                bak.unlink()
+
+            again = brain.sync_global(
+                pull=True,
+                push=False,
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+            self.assertEqual(again["pulled"], 0)
+            self.assertEqual(list(root.glob("sync-state.json.future-cursor-*.bak")), [])
+
+    def test_deleting_future_dated_cloud_record_does_not_resurrect(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            now = int(brain.time.time() * 1000)
+            future = now + 7 * 60 * 60 * 1000
+            ReplicaHandler.records["future-del-mono"] = {
+                "id": "future-del-mono",
+                "content": "Future cloud entry monotonic tombstone",
+                "tags": ["tombstone"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": now,
+                "updated_at": future,
+                "deleted_at": None,
+            }
+            ReplicaHandler.records["future-del-legacy"] = {
+                "id": "future-del-legacy",
+                "content": "Future cloud entry non-monotonic tombstone",
+                "tags": ["tombstone"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": now,
+                "updated_at": future + 1000,
+                "deleted_at": None,
+            }
+
+            first = brain.sync_global(
+                pull=True,
+                push=True,
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+            self.assertEqual(first["pulled"], 2)
+
+            # Monotonic server tombstone (> prior future timestamp) and legacy non-monotonic tombstone (Date.now())
+            ReplicaHandler.records["future-del-mono"].update({
+                "updated_at": future + 1,
+                "deleted_at": now + 5000,
+                "content": None,
+            })
+            ReplicaHandler.records["future-del-legacy"].update({
+                "updated_at": now + 6000,
+                "deleted_at": now + 6000,
+                "content": None,
+            })
+
+            second = brain.sync_global(
+                pull=True,
+                push=True,
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+            self.assertEqual(second["deleted_local"], 2)
+            self.assertEqual(second["pushed"], 0)
+            self.assertEqual(second["conflicts_local_wins"], 0)
+            self.assertEqual(list((root / "lessons").glob("*.md")), [])
+            self.assertEqual(len(list((root / "sync-trash").glob("*.md"))), 2)
+            self.assertIsNotNone(ReplicaHandler.records["future-del-mono"]["deleted_at"])
+            self.assertIsNotNone(ReplicaHandler.records["future-del-legacy"]["deleted_at"])
+
+    def test_legacy_persisted_deleted_state_with_unchanged_file_does_not_resurrect(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            store = brain._store("global", global_root=root)
+            now = int(brain.time.time() * 1000)
+            tombstone_ts = now - 3_600_000
+            local_path = brain.remember(
+                "Legacy zombie note",
+                "Unchanged local file left behind by legacy pull-only",
+                tags=["tombstone"],
+                scope="global",
+                global_root=root,
+            )
+            record = brain._memory_record_from_file(local_path)
+            memory_id = record["id"]
+
+            # Simulate legacy pull-only leaving file intact while recording deleted=True
+            # AND cursor already at/beyond the tombstone (after_ms == tombstone_ts),
+            # so pull returns 0 records and push must still honor persisted deleted=True.
+            brain._save_sync_state(
+                store,
+                {
+                    "version": 1,
+                    "after_ms": tombstone_ts,
+                    "after_id": memory_id,
+                    "timezone_cursor_migrated": True,
+                    "records": {
+                        memory_id: {
+                            "path": str(local_path),
+                            "hash": record["hash"],
+                            "remote_updated_at": tombstone_ts,
+                            "deleted": True,
+                        }
+                    },
+                },
+            )
+            ReplicaHandler.records[memory_id] = {
+                "id": memory_id,
+                "content": None,
+                "tags": [],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": tombstone_ts - 10_000,
+                "updated_at": tombstone_ts,
+                "deleted_at": tombstone_ts,
+            }
+
+            result = brain.sync_global(
+                pull=True,
+                push=True,
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+            self.assertEqual(result["deleted_local"], 1)
+            self.assertEqual(result["pushed"], 0)
+            self.assertEqual(result["conflicts_local_wins"], 0)
+            self.assertFalse(local_path.exists())
+            self.assertEqual(len(list((root / "sync-trash").glob("*.md"))), 1)
+            self.assertIsNotNone(ReplicaHandler.records[memory_id]["deleted_at"])
+
     def test_auto_scope_defaults_global_and_supports_namespace_tags(self):
         with tempfile.TemporaryDirectory() as temp:
             tmp = Path(temp)
@@ -263,6 +510,270 @@ class LocalBrainSyncTests(unittest.TestCase):
         finally:
             if previous is not None:
                 os.environ["SECOND_BRAIN_REMOTE_URL"] = previous
+
+    def test_sync_lock_rejects_concurrent_run_and_releases_cleanly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            store = brain._store("global", global_root=root)
+            brain._save_sync_state(
+                store,
+                {"version": 1, "after_ms": 42, "after_id": "seed", "records": {}},
+            )
+            ReplicaHandler.records["cloud-lock"] = {
+                "id": "cloud-lock",
+                "content": "Cloud lock test note",
+                "tags": ["lock"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": 1_700_000_100_000,
+                "updated_at": 1_700_000_100_000,
+                "deleted_at": None,
+            }
+
+            with brain._sync_lock(store):
+                with self.assertRaises(brain.SyncLockError):
+                    brain.sync_global(
+                        global_root=root,
+                        remote_url=self.remote_url,
+                        token="test-token",
+                    )
+                state_during = json.loads((root / brain.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+                self.assertEqual(state_during["after_ms"], 42)
+
+            self.assertTrue((root / "sync.lock").exists())
+            summary = brain.sync_global(
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+            self.assertEqual(summary["pulled"], 1)
+
+    def test_save_sync_state_preserves_existing_file_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            store = brain._store("global", global_root=root)
+            brain._save_sync_state(
+                store,
+                {"version": 1, "after_ms": 123, "after_id": "init", "records": {}},
+            )
+
+            with mock.patch("os.replace", side_effect=OSError("simulated replace error")):
+                with self.assertRaises(OSError):
+                    brain._save_sync_state(
+                        store,
+                        {"version": 1, "after_ms": 999, "after_id": "new", "records": {}},
+                    )
+
+            saved = json.loads((root / brain.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(saved["after_ms"], 123)
+            self.assertEqual(saved["after_id"], "init")
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell runner test")
+    def test_powershell_runner_end_to_end_stderr_preflight_and_rotation(self):
+        script_path = Path(__file__).with_name("sync-second-brain.ps1")
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            temp_cwd = tmp / "other_cwd"
+            temp_cwd.mkdir(parents=True)
+            home_dir = tmp / "home"
+            home_dir.mkdir(parents=True)
+            global_root = home_dir / "sb_global"
+            lessons_dir = global_root / "lessons"
+            (lessons_dir / "malformed.md").mkdir(parents=True)
+
+            base_env = os.environ.copy()
+            base_env["USERPROFILE"] = str(home_dir)
+            base_env["HOME"] = str(home_dir)
+            base_env["SECOND_BRAIN_GLOBAL_ROOT"] = "~/sb_global"
+            base_env["SECOND_BRAIN_REMOTE_URL"] = self.remote_url
+            base_env["SECOND_BRAIN_SKIP_USER_ENV"] = "1"
+
+            def run_ps(extra_args=None, env_overrides=None):
+                env = base_env.copy()
+                if env_overrides:
+                    env.update(env_overrides)
+                cmd = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                ]
+                if extra_args:
+                    cmd.extend(extra_args)
+                return subprocess.run(
+                    cmd,
+                    cwd=str(temp_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+
+            # Sub-case A: Happy path + ~ global root + Python stderr warning without PS 5.1 NativeCommandError
+            ReplicaHandler.records["cloud-vn"] = {
+                "id": "cloud-vn",
+                "content": "Bản ghi tiếng Việt kiểm thử đồng bộ",
+                "tags": ["vn"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": 1_700_000_200_000,
+                "updated_at": 1_700_000_200_000,
+                "deleted_at": None,
+            }
+            res_a = run_ps(env_overrides={"SECOND_BRAIN_TOKEN": "test-token"})
+            self.assertEqual(res_a.returncode, 0, msg=res_a.stdout + res_a.stderr)
+            pulled_files = [p for p in lessons_dir.glob("*.md") if p.is_file()]
+            self.assertTrue(
+                any("Bản ghi tiếng Việt kiểm thử đồng bộ" in p.read_text(encoding="utf-8") for p in pulled_files)
+            )
+            log_path = global_root / "sync.log"
+            log_bytes = log_path.read_bytes()
+            self.assertFalse(log_bytes.startswith(b"\xef\xbb\xbf"))
+            log_text_a = log_bytes.decode("utf-8")
+            self.assertIn("starting mode=sync", log_text_a)
+            self.assertIn("Warning: skipped malformed memory", log_text_a)
+            self.assertIn("Sync complete: pulled=1", log_text_a)
+            self.assertIn("exit=0", log_text_a)
+
+            # Sub-case B: Preflight missing token error logged to sync.log
+            res_b = run_ps(env_overrides={"SECOND_BRAIN_TOKEN": ""})
+            self.assertEqual(res_b.returncode, 1, msg=res_b.stdout + res_b.stderr)
+            log_text_b = log_path.read_text(encoding="utf-8")
+            self.assertIn("ERROR:", log_text_b)
+            self.assertIn("SECOND_BRAIN_TOKEN", log_text_b)
+            self.assertIn("exit=1", log_text_b)
+
+            # Sub-case C: Lock contention exits with code 3 and logs error
+            store = brain._store("global", global_root=global_root)
+            with brain._sync_lock(store):
+                res_c = run_ps(env_overrides={"SECOND_BRAIN_TOKEN": "test-token"})
+            self.assertEqual(res_c.returncode, 3, msg=res_c.stdout + res_c.stderr)
+            log_text_c = log_path.read_text(encoding="utf-8")
+            self.assertIn("Second Brain sync already in progress", log_text_c)
+            self.assertIn("exit=3", log_text_c)
+
+            # Sub-case D: Log rotation + exclusive-locked sync.log best-effort isolation
+            res_d1 = run_ps(
+                extra_args=["-MaxLogBytes", "128"],
+                env_overrides={"SECOND_BRAIN_TOKEN": "test-token"},
+            )
+            self.assertEqual(res_d1.returncode, 0, msg=res_d1.stdout + res_d1.stderr)
+            self.assertTrue((global_root / "sync.log.1").exists())
+            self.assertTrue(log_path.exists())
+
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            invalid_handle = wintypes.HANDLE(-1).value
+            handle = kernel32.CreateFileW(
+                str(log_path),
+                0x40000000,  # GENERIC_WRITE
+                0,           # exclusive share mode
+                None,
+                3,           # OPEN_EXISTING
+                0x80,        # FILE_ATTRIBUTE_NORMAL
+                None,
+            )
+            self.assertNotEqual(handle, invalid_handle, msg=f"CreateFileW failed: {ctypes.get_last_error()}")
+            try:
+                ReplicaHandler.records["cloud-locked-log"] = {
+                    "id": "cloud-locked-log",
+                    "content": "Pulled while sync.log is exclusively locked",
+                    "tags": ["locked-log"],
+                    "source": "cloud",
+                    "origin": "cloud",
+                    "created_at": 1_700_000_300_000,
+                    "updated_at": 1_700_000_300_000,
+                    "deleted_at": None,
+                }
+                res_d2 = run_ps(
+                    extra_args=["-MaxLogBytes", "64"],
+                    env_overrides={"SECOND_BRAIN_TOKEN": "test-token"},
+                )
+            finally:
+                kernel32.CloseHandle(handle)
+
+            self.assertEqual(res_d2.returncode, 0, msg=res_d2.stdout + res_d2.stderr)
+            pulled_after = [p for p in lessons_dir.glob("*.md") if p.is_file()]
+            self.assertTrue(
+                any("Pulled while sync.log is exclusively locked" in p.read_text(encoding="utf-8") for p in pulled_after)
+            )
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell runner test")
+    def test_powershell_runner_resolves_relative_global_root_after_set_location(self):
+        script_path = Path(__file__).with_name("sync-second-brain.ps1")
+        local_brain_path = Path(__file__).with_name("local_brain.py")
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            proc_cwd = tmp / "proc_cwd"
+            alt_cwd = tmp / "alt_cwd"
+            proc_cwd.mkdir(parents=True)
+            alt_cwd.mkdir(parents=True)
+
+            env = os.environ.copy()
+            env["SECOND_BRAIN_GLOBAL_ROOT"] = "./rel_brain"
+            env["SECOND_BRAIN_TOKEN"] = "test-token"
+            env["SECOND_BRAIN_REMOTE_URL"] = self.remote_url
+            env["SECOND_BRAIN_SKIP_USER_ENV"] = "1"
+
+            ReplicaHandler.records["cloud-rel"] = {
+                "id": "cloud-rel",
+                "content": "Relative global root parity note",
+                "tags": ["rel-root"],
+                "source": "cloud",
+                "origin": "cloud",
+                "created_at": 1_700_000_400_000,
+                "updated_at": 1_700_000_400_000,
+                "deleted_at": None,
+            }
+
+            py_root = subprocess.run(
+                ["python", str(local_brain_path), "global-root"],
+                cwd=str(alt_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            expected_root = (alt_cwd / "rel_brain").resolve()
+            self.assertEqual(Path(py_root.stdout.strip()), expected_root)
+
+            ps_cmd = f"Set-Location -LiteralPath '{alt_cwd}'; & '{script_path}'"
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                cwd=str(proc_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertFalse((proc_cwd / "rel_brain").exists())
+            self.assertTrue((expected_root / brain.SYNC_STATE_FILE).exists())
+            self.assertTrue((expected_root / "sync.log").exists())
+            self.assertTrue((expected_root / brain.SYNC_LOCK_FILE).exists())
+            pulled = list((expected_root / "lessons").glob("*.md"))
+            self.assertEqual(len(pulled), 1)
+            self.assertIn("Relative global root parity note", pulled[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
