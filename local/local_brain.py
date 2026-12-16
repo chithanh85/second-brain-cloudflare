@@ -345,34 +345,51 @@ def recall(query, limit=5, scope="auto", repo_root=None, global_root=None):
 
 
 def recent(limit=10, scope="auto", repo_root=None, global_root=None):
-    items = []
+    candidates = []
     for store in _stores_for_read(scope, repo_root, global_root):
         brain_dir = store["brain_dir"]
         if not brain_dir.exists():
             continue
-        for file_path in brain_dir.glob("*.md"):
-            try:
-                content = file_path.read_text(encoding="utf-8")
-                entry_type = "unknown"
-                for line in content.splitlines():
-                    if line.startswith("**Type:**"):
-                        entry_type = line[len("**Type:**"):].strip()
-                        break
-                items.append(
-                    {
-                        "file": file_path,
-                        "summary": _memory_summary(content),
-                        "entry_type": entry_type,
-                        "date": file_path.stem[:8],
-                        "label": store["label"],
-                        "mtime": file_path.stat().st_mtime,
-                    }
-                )
-            except Exception:
-                pass
+        try:
+            with os.scandir(brain_dir) as entries:
+                for entry in entries:
+                    if not Path(entry.name).match("*.md"):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    candidates.append((mtime, Path(entry.path), store["label"]))
+        except OSError:
+            continue
 
-    items.sort(key=lambda item: item["mtime"], reverse=True)
-    items = items[:limit]
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    items = []
+    for mtime, file_path, label in candidates:
+        if len(items) >= limit:
+            break
+        try:
+            content = file_path.read_text(encoding="utf-8")
+            entry_type = "unknown"
+            for line in content.splitlines():
+                if line.startswith("**Type:**"):
+                    entry_type = line[len("**Type:**"):].strip()
+                    break
+            items.append(
+                {
+                    "file": file_path,
+                    "summary": _memory_summary(content),
+                    "entry_type": entry_type,
+                    "date": file_path.stem[:8],
+                    "label": label,
+                    "mtime": mtime,
+                }
+            )
+        except Exception:
+            pass
+
     print(f"Recent {len(items)} memories:\n")
     for item in items:
         print(
@@ -517,16 +534,24 @@ def _load_sync_state(store):
         }
 
 
-def _save_sync_state(store, state):
+def _serialize_sync_state(state):
+    return json.dumps(state, ensure_ascii=False, indent=2)
+
+
+def _save_sync_state(store, state, previous_snapshot=None):
+    serialized = _serialize_sync_state(state)
+    if previous_snapshot is not None and serialized == previous_snapshot:
+        return serialized
     root = store["root"]
     root.mkdir(parents=True, exist_ok=True)
     state_path = root / SYNC_STATE_FILE
     temp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        temp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp_path.write_text(serialized, encoding="utf-8")
         os.replace(temp_path, state_path)
     finally:
         temp_path.unlink(missing_ok=True)
+    return serialized
 
 
 def _remote_request(method, path, token, base_url=None, payload=None, query=None, timeout=30):
@@ -664,9 +689,19 @@ def sync_global(
 
     with _sync_lock(store):
         store["brain_dir"].mkdir(parents=True, exist_ok=True)
+        state_path = store["root"] / SYNC_STATE_FILE
+        try:
+            raw_disk_state = state_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raw_disk_state = None
         state = _load_sync_state(store)
+        persisted_snapshot = (
+            raw_disk_state
+            if raw_disk_state is not None and raw_disk_state == _serialize_sync_state(state)
+            else None
+        )
         state_records = state.setdefault("records", {})
-        local_records = _scan_global_records(store)
+        local_records = None
 
         if pull:
             # The remote feed uses client-supplied wall-clock timestamps. A legacy
@@ -706,6 +741,8 @@ def sync_global(
                 for remote in records:
                     if not isinstance(remote, dict) or not remote.get("id"):
                         continue
+                    if local_records is None:
+                        local_records = _scan_global_records(store)
                     memory_id = str(remote["id"])
                     remote_updated = int(remote.get("updated_at") or 0)
                     previous = state_records.get(memory_id) or {}
@@ -787,13 +824,13 @@ def sync_global(
                     state["after_id"] = after_id
                 if not response.get("has_more"):
                     state["timezone_cursor_migrated"] = True
-                    _save_sync_state(store, state)
+                    persisted_snapshot = _save_sync_state(store, state, previous_snapshot=persisted_snapshot)
                     break
-                _save_sync_state(store, state)
+                persisted_snapshot = _save_sync_state(store, state, previous_snapshot=persisted_snapshot)
 
         # Persist pull progress before any networked push so an interrupted sync is
         # resumable without duplicating the cloud history locally.
-        _save_sync_state(store, state)
+        persisted_snapshot = _save_sync_state(store, state, previous_snapshot=persisted_snapshot)
 
         if push:
             local_records = _scan_global_records(store)
@@ -860,7 +897,7 @@ def sync_global(
                     }
                     summary["pushed"] += 1
 
-        _save_sync_state(store, state)
+        persisted_snapshot = _save_sync_state(store, state, previous_snapshot=persisted_snapshot)
         print(
             "Sync complete: "
             f"pulled={summary['pulled']} "

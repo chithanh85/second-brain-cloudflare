@@ -775,6 +775,162 @@ class LocalBrainSyncTests(unittest.TestCase):
             self.assertEqual(len(pulled), 1)
             self.assertIn("Relative global root parity note", pulled[0].read_text(encoding="utf-8"))
 
+    def test_sync_global_skips_initial_scan_and_state_writes_on_noop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            local_file = brain.remember(
+                "Synced note",
+                "Original detail",
+                tags=["perf"],
+                scope="global",
+                global_root=root,
+            )
+            init_summary = brain.sync_global(
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+            self.assertEqual(init_summary["pushed"], 1)
+            # Advance pull cursor past the newly pushed record (steady-state baseline)
+            brain.sync_global(
+                global_root=root,
+                remote_url=self.remote_url,
+                token="test-token",
+            )
+
+            orig_scan = brain._scan_global_records
+            orig_replace = os.replace
+            with mock.patch.object(brain, "_scan_global_records", wraps=orig_scan) as scan_spy, \
+                 mock.patch("os.replace", wraps=orig_replace) as replace_spy:
+                noop_both = brain.sync_global(
+                    pull=True,
+                    push=True,
+                    global_root=root,
+                    remote_url=self.remote_url,
+                    token="test-token",
+                )
+                self.assertEqual(noop_both["pulled"], 0)
+                self.assertEqual(noop_both["pushed"], 0)
+                self.assertEqual(scan_spy.call_count, 1)
+                self.assertEqual(replace_spy.call_count, 0)
+
+                scan_spy.reset_mock()
+                replace_spy.reset_mock()
+                noop_pull = brain.sync_global(
+                    pull=True,
+                    push=False,
+                    global_root=root,
+                    remote_url=self.remote_url,
+                    token="test-token",
+                )
+                self.assertEqual(noop_pull["pulled"], 0)
+                self.assertEqual(scan_spy.call_count, 0)
+                self.assertEqual(replace_spy.call_count, 0)
+
+                # Corrupt state file (JSON and invalid UTF-8) must still be recovered and persisted
+                state_path = root / brain.SYNC_STATE_FILE
+                state_path.write_text("{not-json", encoding="utf-8")
+                replace_spy.reset_mock()
+                brain.sync_global(
+                    pull=True,
+                    push=False,
+                    global_root=root,
+                    remote_url=self.remote_url,
+                    token="test-token",
+                )
+                self.assertGreaterEqual(replace_spy.call_count, 1)
+                repaired = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(repaired["version"], 1)
+
+                state_path.write_bytes(b"\xff\xfe\x00")
+                replace_spy.reset_mock()
+                brain.sync_global(
+                    pull=True,
+                    push=False,
+                    global_root=root,
+                    remote_url=self.remote_url,
+                    token="test-token",
+                )
+                self.assertGreaterEqual(replace_spy.call_count, 1)
+                repaired_bin = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(repaired_bin["version"], 1)
+
+            # Mid-pull local edit must still be detected by fresh pre-push scan
+            orig_remote = brain._remote_request
+
+            def edit_during_pull(method, path, token, **kwargs):
+                resp = orig_remote(method, path, token, **kwargs)
+                if method == "GET" and path == "/sync/changes":
+                    text = local_file.read_text(encoding="utf-8").replace("Original detail", "Edited during GET")
+                    local_file.write_text(text, encoding="utf-8")
+                return resp
+
+            with mock.patch.object(brain, "_remote_request", side_effect=edit_during_pull):
+                mid_edit = brain.sync_global(
+                    pull=True,
+                    push=True,
+                    global_root=root,
+                    remote_url=self.remote_url,
+                    token="test-token",
+                )
+            self.assertEqual(mid_edit["pushed"], 1)
+            mem_id = brain._memory_record_from_file(local_file)["id"]
+            self.assertIn("Edited during GET", ReplicaHandler.records[mem_id]["content"])
+
+    def test_recent_reads_only_top_limit_and_skips_unreadable_newest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "brain"
+            lessons_dir = root / "lessons"
+            lessons_dir.mkdir(parents=True)
+            for idx in range(1, 6):
+                ext = "MD" if (os.name == "nt" and idx == 5) else "md"
+                p = lessons_dir / f"2026121{idx}-note-{idx}.{ext}"
+                p.write_text(
+                    f"# Lesson: Note {idx}\n**Type:** lesson\n\nBody {idx}\n",
+                    encoding="utf-8",
+                )
+                ts = 1_700_000_000 + idx
+                os.utime(p, (ts, ts))
+
+            bad_newest = lessons_dir / "20261219-bad-newest.md"
+            bad_newest.write_bytes(b"\xff\xfe\x00")
+            os.utime(bad_newest, (1_700_000_010, 1_700_000_010))
+
+            orig_read_text = Path.read_text
+            read_calls = []
+
+            def counted_read_text(path_obj, *args, **kwargs):
+                read_calls.append(path_obj.name)
+                return orig_read_text(path_obj, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=counted_read_text):
+                items = brain.recent(limit=2, scope="global", global_root=root)
+
+            self.assertEqual([item["summary"] for item in items], ["Lesson: Note 5", "Lesson: Note 4"])
+            self.assertEqual(len(read_calls), 3)
+            self.assertEqual(read_calls[0], "20261219-bad-newest.md")
+
+            read_calls.clear()
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=counted_read_text):
+                empty = brain.recent(limit=0, scope="global", global_root=root)
+            self.assertEqual(empty, [])
+            self.assertEqual(read_calls, [])
+
+            # PermissionError on one store's brain_dir must skip that store and still return global memories
+            repo_dir = Path(temp) / "denied_repo"
+            (repo_dir / ".git").mkdir(parents=True)
+            (repo_dir / "docs" / "wiki" / "lessons").mkdir(parents=True)
+            orig_scandir = os.scandir
+
+            def scandir_with_denied_repo(path):
+                if Path(path) == (repo_dir / "docs" / "wiki" / "lessons"):
+                    raise PermissionError("simulated access denied")
+                return orig_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=scandir_with_denied_repo):
+                auto_items = brain.recent(limit=2, scope="auto", repo_root=repo_dir, global_root=root)
+            self.assertEqual([item["summary"] for item in auto_items], ["Lesson: Note 5", "Lesson: Note 4"])
+
 
 if __name__ == "__main__":
     unittest.main()
