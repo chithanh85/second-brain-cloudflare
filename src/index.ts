@@ -321,7 +321,10 @@ async function touchSyncMeta(
     `INSERT INTO sync_meta (entry_id, updated_at, origin, deleted_at)
      VALUES (?, ?, ?, ?)
      ON CONFLICT(entry_id) DO UPDATE SET
-       updated_at = excluded.updated_at,
+       updated_at = CASE
+         WHEN sync_meta.updated_at >= excluded.updated_at THEN sync_meta.updated_at + 1
+         ELSE excluded.updated_at
+       END,
        origin = excluded.origin,
        deleted_at = excluded.deleted_at`
   ).bind(entryId, updatedAt, origin, deletedAt).run();
